@@ -16,6 +16,7 @@ use crate::pip_model::PIPCost;
 use crate::random::RandomGenerator;
 use crate::substitution_models::{QMatrix, SubstitutionCost};
 use crate::tkf_model::{TKFCost, TKFIndelCost, TKFModel as TKFM};
+use crate::transducer::{Transducer, TransducerCost};
 use crate::tree::NodeIdx;
 use crate::Result;
 
@@ -33,6 +34,12 @@ impl<A: Alignment> Compatible<SprOptimiser> for BasicParsimonyCost<A> {}
 impl<A: Alignment> Compatible<NniOptimiser> for BasicParsimonyCost<A> {}
 impl<T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFIndelCost<T, AA> {}
 impl<Q: QMatrix, T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFCost<Q, T, AA> {}
+// The transducer cost supports only single rooted NNI topology updates (see
+// `TransducerIndelCost::update_tree`), so no `SprOptimiser` compatibility is provided.
+impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
+    for TransducerCost<Q, T, AA>
+{
+}
 
 pub struct TopologyOptimiser<'a, MO, C, R>
 where

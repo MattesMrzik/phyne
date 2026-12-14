@@ -987,3 +987,55 @@ fn tkf92_topo_opti() {
         assert_relative_eq!(new_cost, result.final_cost, epsilon = 1e-7);
     }
 }
+
+#[test]
+fn transducer_cost_supports_nni_tree_search() {
+    use crate::alignment::{AncestralAlignment, MASA};
+    use crate::substitution_models::dna_models::JC69;
+    use crate::tkf_model::transducer::MyTKFTransducer;
+    use crate::transducer::TransducerCostBuilder;
+
+    let tree = tree!("(((A:1.0,B:1.0)I1:1.0,C:1.0)I2:1.0,D:1.0)R;");
+    let seqs = Sequences::new_unchecked(vec![
+        record!("R", b"-AA-"),
+        record!("I2", b"AAAA"),
+        record!("I1", b"AAAA"),
+        record!("A", b"A-A-"),
+        record!("B", b"-AA-"),
+        record!("C", b"AA--"),
+        record!("D", b"-A-A"),
+    ]);
+    let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
+    let phylo = PhyloInfo { msa, tree };
+    let model = MyTKFTransducer::default();
+    let subst_model = SubstModel::<JC69>::new(&[], &[]);
+    let cost = TransducerCostBuilder::new(model.clone(), subst_model.clone(), phylo)
+        .build()
+        .unwrap();
+
+    let initial_cost = TreeSearchCost::cost(&cost);
+    let mut rng = FakeGenerator::default();
+    let result = TopologyOptimiser::with_stop_condition(
+        cost,
+        NniOptimiser {},
+        &mut rng,
+        StopCondition::fixed_iter(NonZeroUsize::new(1).unwrap()),
+    )
+    .run()
+    .unwrap();
+
+    assert_eq!(result.iterations, 1);
+    assert!(result.final_cost.is_finite());
+    assert!(result.final_cost >= initial_cost - 1e-8);
+
+    // The cached, partially invalidated cost must agree with a cost built from
+    // scratch on the updated tree and MSA (as for the TKF92 cost).
+    let fresh = TransducerCostBuilder::new(model, subst_model, result.cost.phylo().clone())
+        .build()
+        .unwrap();
+    assert_relative_eq!(
+        result.final_cost,
+        TreeSearchCost::cost(&fresh),
+        epsilon = 1e-8
+    );
+}

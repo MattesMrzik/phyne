@@ -327,9 +327,14 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
             // the two moved subtrees keep their mappings but change parents, so
             // their edge scores (and the dirty node's) must be recomputed. Only
             // the dirty node and its old and new children can be affected.
+            //
+            // The dirty node can also carry a branch-length change, since the NNI
+            // optimiser optimises its branch before returning the move. Its cached
+            // edge machine therefore has to be rebuilt for the new length too.
             let mut info = self.info.borrow_mut();
             for &index in &dirty {
                 info.ln_edge_valid.set(index, false);
+                info.machines_valid.set(index, false);
                 let node = self.phylo.tree.nodes[index].idx;
                 for child in self
                     .phylo
@@ -410,6 +415,22 @@ mod private_tests {
             record!("A0", b"AAB---D"),
             record!("B1", b"-ARAAAW"),
             record!("I1", b"AAA---A"),
+        ]);
+        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
+        PhyloInfo { msa, tree }
+    }
+
+    /// Tree with non-root internal nodes, for tree-move tests.
+    fn nni_test_phylo() -> PhyloInfo<MASA> {
+        let tree = tree!("(((A:1.0,B:1.0)I1:1.0,C:1.0)I2:1.0,D:1.0)R;");
+        let seqs = Sequences::new_unchecked(vec![
+            record!("R", b"-AA-"),
+            record!("I2", b"AAAA"),
+            record!("I1", b"AAAA"),
+            record!("A", b"A-A-"),
+            record!("B", b"-AA-"),
+            record!("C", b"AA--"),
+            record!("D", b"-A-A"),
         ]);
         let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
         PhyloInfo { msa, tree }
@@ -501,18 +522,7 @@ mod private_tests {
         use crate::likelihood::TreeSearchCost;
         use crate::optimisers::rooted_nni;
 
-        let tree = tree!("(((A:1.0,B:1.0)I1:1.0,C:1.0)I2:1.0,D:1.0)R;");
-        let seqs = Sequences::new_unchecked(vec![
-            record!("R", b"-AA-"),
-            record!("I2", b"AAAA"),
-            record!("I1", b"AAAA"),
-            record!("A", b"A-A-"),
-            record!("B", b"-AA-"),
-            record!("C", b"AA--"),
-            record!("D", b"-A-A"),
-        ]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        let phylo = PhyloInfo { msa, tree };
+        let phylo = nni_test_phylo();
         let model = MyTKFTransducer::default();
         let mut cost = TransducerIndelCostBuilder::new(model.clone(), phylo).build();
         let before = cost.logl();
@@ -532,5 +542,75 @@ mod private_tests {
         // The cached, partially invalidated cost agrees with a fresh one.
         let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
         assert_relative_eq!(after, fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn nni_with_branch_length_change_rebuilds_the_edge_machine() {
+        use approx::assert_relative_eq;
+
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::rooted_nni;
+
+        let phylo = nni_test_phylo();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model.clone(), phylo).build();
+        // Populate the machine cache at the original branch lengths.
+        let _ = cost.logl();
+
+        // Swap `A` with `I1`'s sibling `C` and additionally change `I1`'s branch
+        // length, as the NNI optimiser does (it optimises the dirty node's edge).
+        let i1 = cost.phylo().tree.by_id("I1").idx;
+        let a = cost.phylo().tree.by_id("A").idx;
+        let mut new_tree = rooted_nni(&cost.phylo().tree, &i1, &a).unwrap();
+        new_tree.set_blen(&i1, 2.5);
+        cost.update_tree(new_tree);
+
+        // The cached machine for the dirty edge must have been rebuilt for the
+        // new branch length, so the cached cost equals a from-scratch cost.
+        let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
+        assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn blen_update_rebuilds_only_the_changed_edge_machine() {
+        use approx::assert_relative_eq;
+
+        use crate::likelihood::TreeSearchCost;
+
+        let phylo = nni_test_phylo();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model.clone(), phylo).build();
+        let _ = cost.logl();
+
+        let i1 = cost.phylo().tree.by_id("I1").idx;
+        let mut tree = cost.phylo().tree.clone();
+        tree.set_blen(&i1, 2.5);
+        cost.update_tree(tree);
+
+        // The dirty node's machine was invalidated and is rebuilt on demand.
+        assert!(!cost.info.borrow().machines_valid.contains(usize::from(i1)));
+        let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
+        assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn param_update_invalidates_all_edge_machines() {
+        use approx::assert_relative_eq;
+
+        use crate::transducer::TransducerParams;
+
+        let mut cost = test_cost();
+        let _ = cost.logl();
+        assert!(cost.info.borrow().machines_valid.ones().count() > 0);
+
+        cost.set_param(2, 0.3);
+        assert_eq!(cost.info.borrow().machines_valid.ones().count(), 0);
+        assert_eq!(cost.info.borrow().ln_edge_valid.ones().count(), 0);
+
+        // The cached cost recomputes with the new parameter and matches a fresh one.
+        let params = cost.model().params().as_slice().to_vec();
+        let fresh_model = MyTKFTransducer::new(&params);
+        let fresh = TransducerIndelCostBuilder::new(fresh_model, cost.phylo().clone()).build();
+        assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
     }
 }
