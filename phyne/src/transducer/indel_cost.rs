@@ -607,8 +607,9 @@ mod private_tests {
         assert_eq!(cost.info.borrow().ln_edge_valid.ones().count(), 0);
 
         // The cached cost recomputes with the new parameter and matches a fresh one.
-        let params = cost.model().params().as_slice().to_vec();
-        let fresh_model = MyTKFTransducer::new(&params);
+        let params = cost.model().params();
+        let atomic = [params.lambda(), params.mu(), params.r()];
+        let fresh_model = MyTKFTransducer::new(&atomic);
         let fresh = TransducerIndelCostBuilder::new(fresh_model, cost.phylo().clone()).build();
         assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
     }

@@ -11,10 +11,13 @@ use crate::likelihood::ParamRange;
 /// its priors cannot disagree about the index layout. The optimisers see the flat
 /// slice from [`TransducerParams::as_slice`].
 pub trait TransducerParams: Clone + Display {
-    /// Builds the parameters from the optimiser's flat slice, validating them.
+    /// Builds the parameters from the model's natural parameter slice (e.g.
+    /// `[lambda, mu, r]` for TKF92), validating them.
     fn from_slice(params: &[f64]) -> Self;
 
-    /// The flat parameter vector used by the optimisers.
+    /// The flat parameter vector the optimisers act on. These may be derived
+    /// coordinates rather than the natural parameters, e.g. `[ratio, rate, r]`
+    /// for TKF92.
     fn as_slice(&self) -> &[f64];
 
     /// Sets the parameter at `idx`.
