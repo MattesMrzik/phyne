@@ -78,6 +78,11 @@ impl TransducerParams for Tkf92Params {
     /// Interprets the slice as the atomic `[lambda, mu, r]`. Invalid parameters
     /// are replaced by defaults.
     fn from_slice(params: &[f64]) -> Self {
+        // An empty slice means "use the defaults"; do not warn about zeros that
+        // were never supplied.
+        if params.is_empty() {
+            return Self::from_atomic(DEFAULT_LAMBDA, DEFAULT_MU, DEFAULT_R);
+        }
         let mut values = [0.0; 3];
         let n = params.len().min(3);
         values[..n].copy_from_slice(&params[..n]);

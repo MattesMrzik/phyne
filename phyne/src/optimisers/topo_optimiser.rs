@@ -16,7 +16,7 @@ use crate::pip_model::PIPCost;
 use crate::random::RandomGenerator;
 use crate::substitution_models::{QMatrix, SubstitutionCost};
 use crate::tkf_model::{TKFCost, TKFIndelCost, TKFModel as TKFM};
-use crate::transducer::{Transducer, TransducerCost};
+use crate::transducer::{Transducer, TransducerCost, TransducerIndelCost};
 use crate::tree::NodeIdx;
 use crate::Result;
 
@@ -38,6 +38,10 @@ impl<Q: QMatrix, T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for T
 // `TransducerIndelCost::update_tree`), so no `SprOptimiser` compatibility is provided.
 impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
     for TransducerCost<Q, T, AA>
+{
+}
+impl<T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
+    for TransducerIndelCost<T, AA>
 {
 }
 
