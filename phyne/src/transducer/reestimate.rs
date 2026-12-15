@@ -2632,8 +2632,7 @@ mod private_tests {
             record!("D", b"-AA-"),
             record!("E", b"AA-A"),
         ]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        PhyloInfo { msa, tree }
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
     }
 
     /// Joint re-estimation of a connected path of three/four nodes, including a
@@ -2675,8 +2674,7 @@ mod private_tests {
             record!("B", b"--"),
             record!("A", b"--"),
         ]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        PhyloInfo { msa, tree }
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
     }
 
     /// Two nodes far apart (the ends of an SPR move) are checked against the
@@ -2753,8 +2751,7 @@ mod private_tests {
                 })
                 .collect(),
         );
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        PhyloInfo { msa, tree }
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
     }
 
     #[test]
@@ -2968,8 +2965,7 @@ mod private_tests {
                 .map(|(id, sequence)| record!(id.as_str(), &sequence))
                 .collect(),
         );
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        PhyloInfo { msa, tree }
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
     }
 
     fn generated_internal_pairs(tree: &Tree) -> Vec<(NodeIdx, NodeIdx)> {

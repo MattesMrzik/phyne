@@ -291,8 +291,7 @@ mod private_tests {
                         record!("A", b"AA--A-"),
                         record!("B", b"A-A--A"),
                     ]);
-                    let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-                    PhyloInfo { msa, tree }
+                    MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
                 }
                 "cherry3" => {
                     let tree = tree!("(A:0.3,(B:0.7,C:1.1)I:0.5)R;");
@@ -303,8 +302,7 @@ mod private_tests {
                         record!("B", b"A---AA--"),
                         record!("C", b"A---A-AA"),
                     ]);
-                    let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-                    PhyloInfo { msa, tree }
+                    MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
                 }
                 "branched4" => {
                     let tree = tree!("(A:0.25,(B:0.6,(C:0.4,D:1.2)I2:0.8)I1:0.3)R;");
@@ -317,8 +315,7 @@ mod private_tests {
                         record!("C", b"AA--A-A-A-"),
                         record!("D", b"AA-----AAA"),
                     ]);
-                    let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-                    PhyloInfo { msa, tree }
+                    MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
                 }
                 "branched4_params2" => {
                     let tree = tree!("(A:0.4,(B:0.2,(C:1.1,D:0.7)I2:0.9)I1:0.5)R;");
@@ -331,8 +328,7 @@ mod private_tests {
                         record!("C", b"AA--AA-A-"),
                         record!("D", b"AA----AAA"),
                     ]);
-                    let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-                    PhyloInfo { msa, tree }
+                    MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
                 }
                 "masa_dna_376" => {
                     let dir =
@@ -344,7 +340,7 @@ mod private_tests {
                     .build_with_ancestors()
                     .unwrap()
                 }
-                "masa_reestimate_252" => {
+                "masa_reestimate_251" => {
                     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/tkf/reestimate");
                     PhyloInfoBuilder::with_attrs(dir.join("masa.fasta"), dir.join("tree.newick"))
                         .build_with_ancestors()
@@ -396,7 +392,6 @@ mod private_tests {
     #[test]
     fn logl_is_computed_and_finite() {
         use crate::alignment::{AncestralAlignment, Sequences, MASA};
-        use crate::phylo_info::PhyloInfo;
         use crate::transducer::TransducerIndelCostBuilder;
         use crate::{record_wo_desc as record, tree};
 
@@ -406,8 +401,7 @@ mod private_tests {
             record!("A", b"-AA"),
             record!("B", b"AA-"),
         ]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        let phylo = PhyloInfo { msa, tree };
+        let phylo = MASA::from_aligned_with_ancestral(seqs, tree).unwrap();
         let cost = TransducerIndelCostBuilder::new(Tkf92Alifritz::default(), phylo).build();
 
         let logl = cost.logl();
@@ -452,7 +446,6 @@ mod private_tests {
     #[test]
     fn seq_len_logl_is_computed_and_finite() {
         use crate::alignment::{AncestralAlignment, Sequences, MASA};
-        use crate::phylo_info::PhyloInfo;
         use crate::transducer::TransducerIndelCostBuilder;
         use crate::{record_wo_desc as record, tree};
 
@@ -462,8 +455,7 @@ mod private_tests {
             record!("A", b"-AA"),
             record!("B", b"AA-"),
         ]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        let phylo = PhyloInfo { msa, tree };
+        let phylo = MASA::from_aligned_with_ancestral(seqs, tree).unwrap();
         let model = Tkf92Alifritz::default();
         let cost = TransducerIndelCostBuilder::new(model, phylo).build();
 
@@ -473,31 +465,28 @@ mod private_tests {
     }
 
     /// Computes `normal - alifritz` for the 2-leaf cherry tree
-    /// `(A:1.0,B:1.0)R`, comparing the integrated [`TKF92IndelCostBuilder`]
+    /// `(A:1.0,B:1.0)R`, comparing the integrated [`TKFIndelCostBuilder`]
     /// cost with the per-edge ALIFRITZ transducer cost.
     fn normal_minus_alifritz(r: &[u8], a: &[u8], b: &[u8]) -> f64 {
         use crate::alignment::{AncestralAlignment, Sequences, MASA};
         use crate::likelihood::ModelSearchCost;
-        use crate::phylo_info::PhyloInfo;
-        use crate::tkf_model::TKF92IndelCostBuilder;
+        use crate::tkf_model::{TKF92IndelModel, TKFIndelCostBuilder};
         use crate::transducer::TransducerIndelCostBuilder;
         use crate::{record_wo_desc as record, tree};
 
         let tree = tree!("(A:1.0,B:1.0)R;");
         let seqs =
             Sequences::new_unchecked(vec![record!("R", r), record!("A", a), record!("B", b)]);
-        let msa = MASA::from_aligned_with_ancestral(seqs, &tree).unwrap();
-        let phylo = PhyloInfo { msa, tree };
+        let phylo = MASA::from_aligned_with_ancestral(seqs, tree).unwrap();
         let params = [1.0, 1.1, 0.5];
-        let normal = TKF92IndelCostBuilder::new(&params, phylo.clone())
-            .build()
-            .unwrap();
+        let normal =
+            TKFIndelCostBuilder::new(TKF92IndelModel::new(&params).unwrap(), phylo.clone()).build();
         let variable = TransducerIndelCostBuilder::new(Tkf92Alifritz::default(), phylo).build();
         ModelSearchCost::cost(&normal) - variable.logl()
     }
 
     /// The ALIFRITZ transducer cost is expected to agree with the integrated
-    /// [`TKF92IndelCostBuilder`] cost on the same single-column,
+    /// [`TKFIndelCostBuilder`] cost on the same single-column,
     /// Dollo-consistent cherry MSAs.
     #[rstest]
     #[case::homolog(b"A", b"A", b"A")]

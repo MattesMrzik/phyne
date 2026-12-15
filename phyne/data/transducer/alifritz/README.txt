@@ -69,7 +69,7 @@ root. `indlik_golden.csv` stores the resulting values for four small binary
 rooted trees/MSAs and two longer MASA alignments from this repository:
 
     data/tkf/fixed_fragments/masa_dna.fasta + tree.newick   (7 nodes, 376 columns)
-    data/tkf/reestimate/masa.fasta + tree.newick            (381 nodes, 252 columns)
+    data/tkf/reestimate/masa.fasta + tree.newick            (381 nodes, 251 columns)
 
 Because ALIFRITZ subtracts the parent length prior for non-root parents only,
 its `indlik` contains the root prior once per root child edge; for the binary
