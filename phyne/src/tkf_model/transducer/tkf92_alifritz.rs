@@ -46,14 +46,37 @@ impl Tkf92Alifritz {
 /// Builds ALIFRITZ's joint TKF92 edge machine (`indel.cc::fillP`) for a branch
 /// of length `time`, as an [`EdgeMachine`] with states Match/Insert/Delete.
 fn machine(time: f64, lambda: f64, mu: f64, r: f64) -> EdgeMachine {
-    let a = (-mu * time).exp();
-    let exp_term = ((lambda - mu) * time).exp();
-    let b = lambda * (1.0 - exp_term) / (mu - lambda * exp_term);
-    let g = 1.0 - mu * (1.0 - exp_term) / ((mu - lambda * exp_term) * (1.0 - a));
     let q = lambda / mu;
-
-    let la = a.ln();
-    let kla = (1.0 - a).ln();
+    let d = mu - lambda;
+    // NJ start trees can contain (near-)zero branch lengths, where the direct
+    // ratios below suffer catastrophic cancellation (and 0/0 at exactly zero)
+    // and produce NaN edge weights. Use expm1/log-domain forms in that regime;
+    // keep the original expression elsewhere, as it is validated against the
+    // compiled ALIFRITZ golden values.
+    let (la, kla, b, g) = if time == 0.0 {
+        (0.0, f64::NEG_INFINITY, 0.0, 0.0)
+    } else if d == 0.0 {
+        let x = lambda * time;
+        let y = -(-x).exp_m1();
+        let b = x / (1.0 + x);
+        let log_r = x.ln() - (1.0 + x).ln() - y.ln();
+        let g = (-log_r.exp_m1()).max(0.0);
+        (-x, y.ln(), b, g)
+    } else if d * time < 1e-4 || mu * time < 1e-4 {
+        let x = -(-d * time).exp_m1();
+        let y = -(-mu * time).exp_m1();
+        let denom = d + lambda * x;
+        let b = lambda * x / denom;
+        let log_r = mu.ln() + x.ln() - denom.ln() - y.ln();
+        let g = (-log_r.exp_m1()).max(0.0);
+        (-mu * time, y.ln(), b, g)
+    } else {
+        let a = (-mu * time).exp();
+        let exp_term = ((lambda - mu) * time).exp();
+        let b = lambda * (1.0 - exp_term) / (mu - lambda * exp_term);
+        let g = 1.0 - mu * (1.0 - exp_term) / ((mu - lambda * exp_term) * (1.0 - a));
+        (a.ln(), (1.0 - a).ln(), b, g)
+    };
     let lb = b.ln();
     let klb = (1.0 - b).ln();
     let lg = g.ln();
@@ -385,6 +408,25 @@ mod private_tests {
             assert!(machine.ln_end(src).is_finite());
             for dest in 0..machine.n_states() {
                 assert!(machine.ln_trans(src, dest).is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn machine_has_no_nan_at_zero_or_tiny_branch_lengths() {
+        let model = Tkf92Alifritz::default();
+        for time in [0.0, f64::EPSILON, 1e-12, 1e-8, 1e-5] {
+            let machine = model.edge_machine(time);
+            assert!(!machine.ln_start_to_end().is_nan(), "time={time}");
+            for src in 0..machine.n_states() {
+                assert!(!machine.ln_start(src).is_nan(), "time={time} start {src}");
+                assert!(!machine.ln_end(src).is_nan(), "time={time} end {src}");
+                for dest in 0..machine.n_states() {
+                    assert!(
+                        !machine.ln_trans(src, dest).is_nan(),
+                        "time={time} transition {src}->{dest}"
+                    );
+                }
             }
         }
     }
