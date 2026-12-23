@@ -7,8 +7,8 @@ use rand::{Rng, SeedableRng};
 use crate::alignment::{Alignment, AncestralAlignment};
 use crate::likelihood::TreeSearchCost;
 use crate::optimisers::{
-    BranchOptimiser, MoveCostInfo, MoveOptimiser, NniOptimiser, SprOptimiser, StopCondition,
-    TreeOptimisationResult,
+    BranchOptimiser, MoveCostInfo, MoveOptimiser, NniOptimiser, RsprOptimiser, SprOptimiser,
+    StopCondition, TreeOptimisationResult,
 };
 use crate::parsimony::scoring::ParsimonyScoring;
 use crate::parsimony::{BasicParsimonyCost, DolloParsimonyCost};
@@ -32,6 +32,7 @@ impl<S: ParsimonyScoring, A: Alignment> Compatible<SprOptimiser> for DolloParsim
 impl<S: ParsimonyScoring, A: Alignment> Compatible<NniOptimiser> for DolloParsimonyCost<S, A> {}
 impl<A: Alignment> Compatible<SprOptimiser> for BasicParsimonyCost<A> {}
 impl<A: Alignment> Compatible<NniOptimiser> for BasicParsimonyCost<A> {}
+impl<C: Compatible<SprOptimiser>> Compatible<RsprOptimiser> for C {}
 impl<T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFIndelCost<T, AA> {}
 impl<Q: QMatrix, T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFCost<Q, T, AA> {}
 // The transducer cost supports only single rooted NNI topology updates (see
@@ -324,6 +325,12 @@ mod private_tests {
     }
 
     #[test]
+    fn single_iter_pip_dna_rspr() {
+        let info = dna_test_data();
+        single_iter_pip_template::<JC69, RsprOptimiser>(info, RsprOptimiser::new(5));
+    }
+
+    #[test]
     #[cfg_attr(feature = "ci_coverage", ignore)]
     fn single_iter_pip_dna_spr_long() {
         let info = dna_test_data();
@@ -403,6 +410,12 @@ mod private_tests {
     fn single_iteration_substitution_dna_spr() {
         let info = dna_test_data();
         single_iter_substitution_template::<JC69, SprOptimiser>(info, SprOptimiser {});
+    }
+
+    #[test]
+    fn single_iteration_substitution_dna_rspr() {
+        let info = dna_test_data();
+        single_iter_substitution_template::<JC69, RsprOptimiser>(info, RsprOptimiser::new(5));
     }
 
     #[test]

@@ -53,23 +53,6 @@ impl Display for SprOptimiser {
 }
 
 impl SprOptimiser {
-    fn available_regraft_locations<'a>(
-        &self,
-        tree: &'a Tree,
-        prune_location: &NodeIdx,
-    ) -> impl Iterator<Item = &'a NodeIdx> {
-        let all_locations = tree.preorder();
-        let prune_subtrees = tree.preorder_subroot(prune_location);
-        let sibling = tree.sibling(prune_location).unwrap();
-        let parent = tree.node(prune_location).parent.unwrap();
-        all_locations.iter().filter(move |&node| {
-            *node != sibling
-                && *node != parent
-                && *node != tree.root
-                && !prune_subtrees.contains(node)
-        })
-    }
-
     fn find_max_cost_regraft_for_prune<C: TreeSearchCost + Clone + Display + Send>(
         &self,
         base_cost: f64,
@@ -83,8 +66,7 @@ impl SprOptimiser {
             return Ok(MoveCostInfo::new(base_cost, tree.clone()));
         }
 
-        let regraft_locations = self
-            .available_regraft_locations(tree, prune_location)
+        let regraft_locations = available_regraft_locations(tree, prune_location)
             .copied()
             .collect_vec();
 
@@ -93,9 +75,24 @@ impl SprOptimiser {
     }
 }
 
+/// Returns all nodes that are valid regraft locations for pruning the subtree at
+/// `prune_location`, independent of any radius restriction.
+pub(crate) fn available_regraft_locations<'a>(
+    tree: &'a Tree,
+    prune_location: &NodeIdx,
+) -> impl Iterator<Item = &'a NodeIdx> {
+    let all_locations = tree.preorder();
+    let prune_subtrees = tree.preorder_subroot(prune_location);
+    let sibling = tree.sibling(prune_location).unwrap();
+    let parent = tree.node(prune_location).parent.unwrap();
+    all_locations.iter().filter(move |&node| {
+        *node != sibling && *node != parent && *node != tree.root && !prune_subtrees.contains(node)
+    })
+}
+
 cfg_if::cfg_if! {
 if #[cfg(feature="par-regraft")] {
-fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
+pub(crate) fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
     base_cost: f64,
     prune_location: NodeIdx,
     regraft_locations: Vec<NodeIdx>,
@@ -114,7 +111,7 @@ fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
 }
 } else if #[cfg(feature="par-regraft-chunk")] {
 /// NOTE: seems to be faster than full on parallel for few taxa
-fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
+pub(crate) fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
     base_cost: f64,
     prune_location: NodeIdx,
     regraft_locations: Vec<NodeIdx>,
@@ -149,7 +146,7 @@ fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
         .unwrap_or_else(|| Ok(MoveCostInfo::new(base_cost, cost.tree().clone())))
 }
 } else if #[cfg(feature="par-regraft-manual")] {
-fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
+pub(crate) fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
     base_cost: f64,
     prune_location: NodeIdx,
     regraft_locations: Vec<NodeIdx>,
@@ -181,7 +178,7 @@ fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
     regraft_recursive(RecursiveForkJoinRegrafter { cost_fn: cost.clone(), prune_location, base_cost }, &regraft_locations)
 }
 } else {
-fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
+pub(crate) fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
     base_cost: f64,
     prune_location: NodeIdx,
     regraft_locations: Vec<NodeIdx>,
@@ -209,7 +206,7 @@ fn calc_best_regraft_cost<C: TreeSearchCost + Clone + Display + Send>(
 /// if the move doesn't result in improvement over `base_cost`
 /// the blen of the regrafted branch is optimised to check if an
 /// improvement could still be reached
-fn calc_spr_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
+pub(crate) fn calc_spr_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
     prune_location: NodeIdx,
     regraft: NodeIdx,
     base_cost: f64,
@@ -303,6 +300,7 @@ fn rooted_spr_unchecked(tree: &Tree, prune_idx: &NodeIdx, regraft_idx: &NodeIdx)
     {
         new_tree.dirty.set(usize::from(prune_sib.idx), true);
         new_tree.dirty.set(usize::from(prune_par.idx), true);
+        new_tree.dirty.set(usize::from(regraft.idx), true);
     }
 
     {

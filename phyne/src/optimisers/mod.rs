@@ -11,6 +11,8 @@ pub mod topo_optimiser;
 pub use topo_optimiser::*;
 pub mod spr_optimiser;
 pub use spr_optimiser::*;
+pub mod rspr_optimiser;
+pub use rspr_optimiser::*;
 pub mod nni_optimiser;
 pub use nni_optimiser::*;
 pub mod move_optimiser;

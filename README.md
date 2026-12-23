@@ -10,7 +10,7 @@ A high-performance Rust crate for indel-aware phylogenetic analysis and multiple
 
 ## Current Functionality
 
-- **Maximum Likelihood Phylogenetic Analysis**: Efficient implementation of phylogenetic tree inference using SPR or NNI moves using likelihood or parsimony cost functions;
+- **Maximum Likelihood Phylogenetic Analysis**: Efficient implementation of phylogenetic tree inference using SPR, rSPR or NNI moves using likelihood or parsimony cost functions;
 - **Multiple Sequence Alignment (MSA)**: Support for Multiple Sequence Alignment using the [IndelMaP algorithm]( https://academic.oup.com/mbe/article/41/7/msae109/7688856 );
 - **Sequence Evolution Models**: Support for various DNA (JC69, K80, TN93, HKY, GTR) and protein (WAG, HIVB, BLOSUM62) substitution models as well as the [Poisson Indel Process (PIP) model]( https://www.pnas.org/doi/10.1073/pnas.1220450110 ) and the [TKF91](https://link.springer.com/article/10.1007/BF02193625)/[TKF92](https://link.springer.com/article/10.1007/BF00163848) models (the TKF models are only compatible with NNI moves, see the documentation of the `Compatible` trait);
 - **High Performance**: Optimised tree search with optional parallel processing capabilities.
