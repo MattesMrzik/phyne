@@ -1232,6 +1232,88 @@ mod private_tests {
     }
 
     #[test]
+    fn raw_high_precision_oracle_matches_transition_logs() {
+        let csv = include_str!("../../data/transducer/h20/raw_oracle_golden.csv");
+        let rows: Vec<Vec<f64>> = csv
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                line.split(',')
+                    .map(|v| v.parse().expect("valid raw-oracle golden value"))
+                    .collect()
+            })
+            .collect();
+        assert!(rows.len() >= 12, "expected a variety of oracle cases");
+        for (row_idx, values) in rows.iter().enumerate() {
+            assert_eq!(values.len(), 14, "unexpected raw-oracle row width");
+            let (lambda, mu, x, y, time) = (values[0], values[1], values[2], values[3], values[4]);
+            let expected = &values[5..14];
+            let params = H20Params::from_slice(&[lambda, mu, x, y]);
+            let machine = H20Machine::default().for_edge(time, &params);
+            for (idx, &ln) in expected.iter().enumerate() {
+                let src = idx / 3;
+                let dst = idx % 3;
+                let actual = machine.ln_trans(src, dst);
+                assert!(
+                    actual.is_finite(),
+                    "row {row_idx} transition ({src},{dst}) was not finite: {actual}"
+                );
+                assert!(
+                    (actual - ln).abs() < 1e-5,
+                    "row {row_idx} transition ({src},{dst}): actual {actual}, expected {ln}"
+                );
+            }
+            let expected_match_end = log_add_exp(expected[0], expected[2]);
+            assert!((machine.ln_start_to_end() - expected_match_end).abs() < 1e-5);
+            for state_idx in 0..3 {
+                assert!(machine.ln_start(state_idx).is_finite());
+                assert!(machine.ln_end(state_idx).is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn cpp_golden_accurate_rows_match_direct_log_transitions() {
+        let mut checked = 0;
+        for row in golden_moments() {
+            let time = row[4];
+            let golden_probs = &row[10..19];
+            // Restrict to well-conditioned rows where the upstream fixed-step
+            // C++ RK4 values are not dominated by rounding/cancellation.
+            if time == 0.0
+                || golden_probs
+                    .iter()
+                    .any(|&p| !(1e-6..=0.999_999).contains(&p))
+            {
+                continue;
+            }
+            let params = H20Params::from_slice(&row[0..4]);
+            let machine = H20Machine::default().for_edge(time, &params);
+            for (idx, &golden_prob) in golden_probs.iter().enumerate() {
+                let src = idx / 3;
+                let dst = idx % 3;
+                let actual = machine.ln_trans(src, dst);
+                let expected = golden_prob.ln();
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "lambda={} mu={} x={} y={} t={}: ({src},{dst}) actual={actual} expected={expected}",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    time
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 15,
+            "expected at least 15 accurate C++ golden rows"
+        );
+    }
+
+    #[test]
     fn match_end_weight_avoids_one_minus_b_cancellation() {
         let tr = H20Transitions {
             a: 1e-15,

@@ -59,8 +59,20 @@ corresponding probability underflows to zero in `f64`.
 
 ## Ground truth for tests
 
-Accurate reference values were obtained with an independent high-precision
-(mpmath/gmpy2, 60–120 decimal digits) adaptive DOPRI5 implementation of the
-same scaled H20 ODE with `rtol = 1e-11` or tighter and very small absolute
-tolerance. Static f64 log-transition goldens generated this way are stored in
-`scaling_golden.csv` and checked by `high_precision_scaling_golden`.
+Accurate reference values come from independent high-precision mpmath adaptive
+DOPRI5 implementations (60–120 decimal digits, `rtol <= 1e-11`, very small
+absolute tolerance):
+
+- `h20_mp_reference.py` integrates the scaled 9-state ODE and generated
+  `scaling_golden.csv` (checked by `high_precision_scaling_golden`).
+- `h20_mp_reference_raw.py` integrates the **unscaled** 9-moment ODE
+  `[TMM, TMI, TIM, TDM, TMD, TDI, TII, TID, TDD]` with no rescaling at all and
+  generated `raw_oracle_golden.csv` (checked by
+  `raw_high_precision_oracle_matches_transition_logs`). The raw oracle covers
+  baseline, tail-decay, rate-asymmetry, `x != y`, near-1 extension, TKF91
+  (`x = y = 0`), tiny-rate, and extreme insertion/deletion cases.
+- The upstream C++ golden files (`moments_golden.csv`, `chopzone_golden.csv`)
+  remain end-to-end checks. Direct log-transition comparisons against
+  `moments_golden.csv` are restricted to well-conditioned rows where the
+  upstream fixed-step `f64` RK4 values are not dominated by cancellation or
+  underflow.
