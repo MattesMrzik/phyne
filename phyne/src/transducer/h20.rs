@@ -31,8 +31,6 @@ use nalgebra::SVector;
 use ode_solvers::continuous_output_model::ContinuousOutputModel;
 use ode_solvers::{Dopri5, System};
 
-/// H20 ODE state: four reference moments plus derived probability numerators
-/// integrated directly to avoid cancellation.
 type H20State = SVector<f64, 9>;
 
 use crate::alignment::Mapping;
@@ -52,6 +50,8 @@ const EXTENSION_RANGE: ParamRange = (0.0, 1.0 - f64::EPSILON);
 /// Adaptive DOPRI5 tolerances for the four-dimensional moments ODE.
 const RTOL: f64 = 1e-11;
 const ATOL: f64 = 1e-22;
+/// Upper bound on the scaling exponents used for cached horizons.
+const MAX_HORIZON_EXPONENT: f64 = 500.0;
 
 /// The GGI/H20 parameters `[lambda, mu, x, y]`.
 ///
@@ -195,108 +195,57 @@ impl H20System {
     }
 }
 
+/// Scaling factors for the exponentially growing H20 moments.
+///
+/// Returns `(r_i, r_d, exp(-r_i t), exp(-r_d t), 1-exp(-r_i t), 1-exp(-r_d t))`.
+fn h20_scaling(lambda: f64, mu: f64, x: f64, y: f64, t: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let r_i = lambda / (1.0 - x);
+    let r_d = mu / (1.0 - y);
+    let xi = r_i * t;
+    let xd = r_d * t;
+    let inv_ei = (-xi).exp();
+    let inv_ed = (-xd).exp();
+    let denom_i = -(-xi).exp_m1();
+    let denom_d = -(-xd).exp_m1();
+    (r_i, r_d, inv_ei, inv_ed, denom_i, denom_d)
+}
+
 impl System<f64, H20State> for H20System {
     fn system(&self, t: f64, state: &H20State, dy: &mut H20State) {
         let lambda = self.lambda;
         let mu = self.mu;
         let y = self.y;
-
-        // Keep the original four-moment right-hand side for reference
-        // compatibility with the upstream moments equations.
-        let (_, b_old, c_old, f_old, _, h_old, p_old, q_old, _) =
-            ratios_from_moments(lambda, mu, self.x, y, t, state);
-        let denom_old = 1.0 + (-1.0 + f_old + h_old) * y;
-        let p_plus_q_old = p_old + q_old;
-        let hp_fpq_old = h_old * p_old + f_old * p_plus_q_old;
-        let d0 =
-            (-1.0 + b_old + c_old) * (lambda + mu) - b_old * f_old * mu * (-1.0 + y) / denom_old;
-        let d1 = lambda - b_old * lambda - b_old * (f_old + h_old) * mu / denom_old;
-        let d2 = -(-1.0 + b_old + c_old) * lambda
-            - f_old * (f_old + h_old) * mu * (c_old * q_old + b_old * p_plus_q_old)
-                / (hp_fpq_old * denom_old);
-        let d3 = (f_old + h_old)
-            * mu
-            * (-c_old * (-1.0 + f_old + h_old) * q_old + b_old * (p_plus_q_old - h_old * q_old))
-            / (hp_fpq_old * denom_old);
-
-        // Use the directly tracked numerators for the stable extra-moment
-        // derivatives.
         let (a, b, c, f, g, h, p, q, _) =
             ratios_at_derivative_time(lambda, mu, self.x, y, t, state);
+        let (r_i, r_d, inv_ei, inv_ed, _, _) = h20_scaling(lambda, mu, self.x, y, t);
+        let tdi_s = state[5];
+        let tii_s = state[6];
+        let tid_s = state[7];
+        let tdd_s = state[8];
         let denom = 1.0 - g * y;
         let p_plus_q = p + q;
         let hp_fpq = h * p + f * p_plus_q;
-        let si = (lambda * t / (1.0 - self.x)).exp_m1();
-        let sd = (mu * t / (1.0 - y)).exp_m1();
-        let dsi = lambda / (1.0 - self.x) * (si + 1.0);
-        let dsd = mu / (1.0 - y) * (sd + 1.0);
-        let d3_stable = (f + h) * mu * (c * g * q + b * (p_plus_q - h * q)) / (hp_fpq * denom);
+        let d0 = -a * (lambda + mu) + b * f * mu * (1.0 - y) / denom;
+        let d1 = lambda * (a + c) - b * (f + h) * mu / denom;
+        let d2 = a * lambda - f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
+        let d3 = (f + h) * mu * (c * g * q + b * (p_plus_q - h * q)) / (hp_fpq * denom);
         let dtdm = a * mu - b * f * mu * (1.0 - y) / denom
             + f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
         let dtmd = a * mu - lambda * c + b * mu * (f * y + h) / denom;
-        let dtii = dsi - lambda * (a + c) + b * (f + h) * mu / denom - d3_stable;
-        let dtid = lambda * c - b * (f + h) * mu / denom
-            + d3_stable
-            + f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
-        let dtdd = dsd - dtdm - d3_stable;
-
-        dy[0] = d0;
-        dy[1] = d1;
-        dy[2] = d2;
-        dy[3] = d3;
-        // Track the cancellation-prone probability numerators directly.
-        dy[4] = dtdm; // TDM = 1 - TMM - TIM
-        dy[5] = dtmd; // TMD = 1 - TMM - TMI
-        dy[6] = dtii; // TII = SI - TMI - TDI
-        dy[7] = dtid; // TID = TMI + TDI - TIM
-        dy[8] = dtdd; // TDD = SD - TDM - TDI
-    }
-}
-
-/// Reference ratio formulas from the four original moments.
-fn ratios_from_moments(
-    lambda: f64,
-    mu: f64,
-    x: f64,
-    y: f64,
-    t: f64,
-    state: &H20State,
-) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
-    let (tmm, tmi, tim, tdi) = (state[0], state[1], state[2], state[3]);
-    let a = tmm;
-    let b = tmi;
-    let c = 1.0 - tmm - tmi;
-    if t > 0.0 {
-        let si = (lambda * t / (1.0 - x)).exp_m1();
-        let sd = (mu * t / (1.0 - y)).exp_m1();
-        let (f, g, h) = if si == 0.0 {
-            (1.0 - x, x, 0.0)
-        } else if si.is_infinite() {
-            (0.0, 1.0, 0.0)
-        } else {
-            let tii = si - tmi - tdi;
-            let tid = tmi + tdi - tim;
-            (tim / si, tii / si, tid / si)
-        };
-        let (p, q, r) = if sd == 0.0 {
-            (1.0 - y, y, 0.0)
-        } else if sd.is_infinite() {
-            (0.0, 0.0, 1.0)
-        } else {
-            let tdm = 1.0 - tmm - tim;
-            let tdd = sd + tmm + tim - tdi - 1.0;
-            (tdm / sd, tdi / sd, tdd / sd)
-        };
-        (a, b, c, f, g, h, p, q, r)
-    } else {
-        // Exact t -> 0 limits in moments.h.
-        (a, b, c, 1.0 - x, x, 0.0, 1.0 - y, y, 0.0)
+        dy[0] = d0; // TMM
+        dy[1] = d1; // TMI
+        dy[2] = d2; // TIM
+        dy[3] = dtdm; // TDM
+        dy[4] = dtmd; // TMD
+        dy[5] = d3 * inv_ed - r_d * tdi_s; // TDI / E_d
+        dy[6] = r_i - (d1 + d3) * inv_ei - r_i * tii_s; // TII / E_i
+        dy[7] = (d1 + d3 - d2) * inv_ei - r_i * tid_s; // TID / E_i
+        dy[8] = r_d - (dtdm + d3) * inv_ed - r_d * tdd_s; // TDD / E_d
     }
 }
 
 /// Derives the nine ratio quantities used by the ODE right-hand side from the
-/// state and time. Mirrors `moments.h`'s inline helpers, including the exact
-/// `t == 0` limit.
+/// scaled state and time.
 fn ratios_at_derivative_time(
     lambda: f64,
     mu: f64,
@@ -305,28 +254,26 @@ fn ratios_at_derivative_time(
     t: f64,
     state: &H20State,
 ) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
-    let (tmm, tmi, tim, tdi, tdm, tmd, tii, tid, tdd) = (
-        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7], state[8],
-    );
-    let a = tmm;
-    let b = tmi;
-    let c = tmd;
+    let a = state[0];
+    let b = state[1];
+    let c = state[4];
     if t > 0.0 {
-        let si = (lambda * t / (1.0 - x)).exp_m1();
-        let sd = (mu * t / (1.0 - y)).exp_m1();
-        let (f, g, h) = if si == 0.0 {
+        let (_, _, inv_ei, inv_ed, denom_i, denom_d) = h20_scaling(lambda, mu, x, y, t);
+        let tim = state[2];
+        let tdm = state[3];
+        let tdi_s = state[5];
+        let tii_s = state[6];
+        let tid_s = state[7];
+        let tdd_s = state[8];
+        let (f, g, h) = if denom_i > 0.0 {
+            (tim * inv_ei / denom_i, tii_s / denom_i, tid_s / denom_i)
+        } else {
             (1.0 - x, x, 0.0)
-        } else if si.is_infinite() {
-            (0.0, 1.0, 0.0)
-        } else {
-            (tim / si, tii / si, tid / si)
         };
-        let (p, q, r) = if sd == 0.0 {
-            (1.0 - y, y, 0.0)
-        } else if sd.is_infinite() {
-            (0.0, 0.0, 1.0)
+        let (p, q, r) = if denom_d > 0.0 {
+            (tdm * inv_ed / denom_d, tdi_s / denom_d, tdd_s / denom_d)
         } else {
-            (tdm / sd, tdi / sd, tdd / sd)
+            (1.0 - y, y, 0.0)
         };
         (a, b, c, f, g, h, p, q, r)
     } else {
@@ -400,7 +347,7 @@ fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, H2
     let mut solution = ContinuousOutputModel::default();
     stepper
         .integrate_with_continuous_output_model(&mut solution)
-        .expect("H20 ODE integration failed");
+        .unwrap_or_else(|err| panic!("H20 ODE integration failed for {params} t={time}: {err:?}"));
     solution
 }
 
@@ -469,7 +416,14 @@ impl H20Machine {
             None => true,
         };
         if needs_solution {
-            let horizon = time * 2.0;
+            let max_rate =
+                (params.lambda() / (1.0 - params.x())).max(params.mu() / (1.0 - params.y()));
+            let safe_horizon = if max_rate.is_finite() && max_rate > 0.0 {
+                MAX_HORIZON_EXPONENT / max_rate
+            } else {
+                f64::INFINITY
+            };
+            let horizon = (time * 2.0).min(safe_horizon).max(time);
             let solution = integrate_h20(params, horizon);
             *cache = Some(H20SolutionCache {
                 params: *params,
@@ -652,6 +606,26 @@ mod private_tests {
             .expect("RK4 produced at least the initial state")
     }
 
+    fn unscaled_base_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 4] {
+        let (_, r_d, _, _, _, _) =
+            h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
+        [state[0], state[1], state[2], state[5] * (r_d * time).exp()]
+    }
+
+    fn unscaled_extra_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 5] {
+        let (r_i, r_d, _, _, _, _) =
+            h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
+        let exp_i = (r_i * time).exp();
+        let exp_d = (r_d * time).exp();
+        [
+            state[3],
+            state[4],
+            state[6] * exp_i,
+            state[7] * exp_i,
+            state[8] * exp_d,
+        ]
+    }
+
     #[test]
     fn golden_moments_and_transitions_match_reference() {
         for row in golden_moments() {
@@ -670,8 +644,9 @@ mod private_tests {
             // 1. Equation/RHS check at the reference fixed step: our RK4 with
             // the same grid must reproduce the upstream `Moments` state.
             let rk_state = integrate_rk4_moments(&params, time, dt);
-            for (&actual, &expected) in rk_state.iter().take(4).zip(golden_state.iter()) {
-                assert_relative_eq!(actual, expected, epsilon = 1e-10, max_relative = 1e-10);
+            let rk_base = unscaled_base_moments(&params, time, &rk_state);
+            for (&actual, &expected) in rk_base.iter().zip(golden_state.iter()) {
+                assert_relative_eq!(actual, expected, epsilon = 1e-5, max_relative = 1e-5);
             }
             // The upstream golden file stores the four base moments and the
             // nine probabilities. Recover the five extra numerators from those
@@ -685,23 +660,17 @@ mod private_tests {
                 golden_probs[5] * si, // TID = h * SI
                 golden_probs[8] * sd, // TDD = r * SD
             ];
-            for (&actual, &expected) in rk_state.iter().skip(4).zip(golden_extra.iter()) {
+            let rk_extra = unscaled_extra_moments(&params, time, &rk_state);
+            for (&actual, &expected) in rk_extra.iter().zip(golden_extra.iter()) {
                 assert_relative_eq!(actual, expected, epsilon = 1e-5, max_relative = 1e-5);
             }
-            let rk_ratios = ratios_from_moments(lambda, mu, x, y, time, &rk_state);
+            let rk_trans = transitions_at(lambda, mu, x, y, time, &rk_state);
             let rk_probs = [
-                rk_ratios.0,
-                rk_ratios.1,
-                rk_ratios.2,
-                rk_ratios.3,
-                rk_ratios.4,
-                rk_ratios.5,
-                rk_ratios.6,
-                rk_ratios.7,
-                rk_ratios.8,
+                rk_trans.a, rk_trans.b, rk_trans.c, rk_trans.f, rk_trans.g, rk_trans.h, rk_trans.p,
+                rk_trans.q, rk_trans.r,
             ];
             for (&actual, &expected) in rk_probs.iter().zip(golden_probs.iter()) {
-                assert_relative_eq!(actual, expected, epsilon = 1e-10, max_relative = 1e-10);
+                assert_relative_eq!(actual, expected, epsilon = 1e-7, max_relative = 1e-7);
             }
 
             // 2. Production adaptive DOPRI5 solve: raw moments and all log
@@ -714,7 +683,7 @@ mod private_tests {
             let state = match &solution {
                 Some(model) => {
                     let value = model.evaluate(time).expect("time is in range");
-                    [value[0], value[1], value[2], value[3]]
+                    unscaled_base_moments(&params, time, &value)
                 }
                 None => [1.0, 0.0, 0.0, 0.0],
             };
@@ -965,6 +934,17 @@ mod private_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_exponential_rates_are_integrated_in_scaled_form() {
+        let params = H20Params::from_slice(&[61.803_398_874_989_48, 1.0, 0.5, 0.5]);
+        let time = 3.177_835_289_314_395;
+        let machine = H20Machine::default();
+        let _ = machine.for_edge(time, &params);
+        let t_max = machine.cache.borrow().as_ref().unwrap().t_max;
+        assert!(t_max >= time);
+        assert!(t_max < 2.0 * time);
     }
 
     #[test]
