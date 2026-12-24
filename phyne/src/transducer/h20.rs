@@ -31,6 +31,13 @@ use nalgebra::SVector;
 use ode_solvers::continuous_output_model::ContinuousOutputModel;
 use ode_solvers::{Dopri5, System};
 
+/// H20 ODE state with exponentially growing moments rescaled by their
+/// insertion/deletion growth factors.
+///
+/// Layout:
+/// `[TMM, TMI, TIM, TDM, TMD, TDI/E_m, TII/E_i, TID/E_m, TDD/E_d]`
+/// where `E_i = exp(lambda*t/(1-x))`, `E_d = exp(mu*t/(1-y))`, and
+/// `E_m = exp(min(lambda/(1-x), mu/(1-y))*t)`.
 type H20State = SVector<f64, 9>;
 
 use crate::alignment::Mapping;
@@ -195,19 +202,81 @@ impl H20System {
     }
 }
 
+#[derive(Clone, Copy)]
+struct H20Scaling {
+    r_i: f64,
+    r_d: f64,
+    r_min: f64,
+    inv_ei: f64,
+    inv_ed: f64,
+    inv_emin: f64,
+    denom_i: f64,
+    denom_d: f64,
+}
+
 /// Scaling factors for the exponentially growing H20 moments.
-///
-/// Returns `(r_i, r_d, exp(-r_i t), exp(-r_d t), 1-exp(-r_i t), 1-exp(-r_d t))`.
-fn h20_scaling(lambda: f64, mu: f64, x: f64, y: f64, t: f64) -> (f64, f64, f64, f64, f64, f64) {
+fn h20_scaling(lambda: f64, mu: f64, x: f64, y: f64, t: f64) -> H20Scaling {
     let r_i = lambda / (1.0 - x);
     let r_d = mu / (1.0 - y);
+    let r_min = r_i.min(r_d);
     let xi = r_i * t;
     let xd = r_d * t;
-    let inv_ei = (-xi).exp();
-    let inv_ed = (-xd).exp();
-    let denom_i = -(-xi).exp_m1();
-    let denom_d = -(-xd).exp_m1();
-    (r_i, r_d, inv_ei, inv_ed, denom_i, denom_d)
+    let xm = r_min * t;
+    H20Scaling {
+        r_i,
+        r_d,
+        r_min,
+        inv_ei: (-xi).exp(),
+        inv_ed: (-xd).exp(),
+        inv_emin: (-xm).exp(),
+        denom_i: -(-xi).exp_m1(),
+        denom_d: -(-xd).exp_m1(),
+    }
+}
+
+/// Returns the normalized weights `(h/(f+h), f/(f+h))` for the row-I
+/// probabilities, avoiding overflow/underflow in the ratio between `TID` and
+/// `TIM`.
+fn normalized_weights(log_first: f64, log_second: f64) -> (f64, f64) {
+    if log_first == f64::NEG_INFINITY && log_second == f64::NEG_INFINITY {
+        (1.0, 0.0)
+    } else if log_first >= log_second {
+        let ratio = (log_second - log_first).exp();
+        (1.0 / (1.0 + ratio), ratio / (1.0 + ratio))
+    } else {
+        let ratio = (log_first - log_second).exp();
+        (ratio / (1.0 + ratio), 1.0 / (1.0 + ratio))
+    }
+}
+
+/// Returns normalized weights `(h/(f+h), f/(f+h))` for row I.
+fn insertion_weights(tim: f64, tid_s: f64, r_min: f64, t: f64) -> (f64, f64) {
+    let log_tid = if tid_s > 0.0 {
+        tid_s.ln() + r_min * t
+    } else {
+        f64::NEG_INFINITY
+    };
+    let log_tim = if tim > 0.0 {
+        tim.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    normalized_weights(log_tid, log_tim)
+}
+
+/// Returns normalized weights `(p/(p+q), q/(p+q))` for row D.
+fn deletion_weights(tdm: f64, tdi_s: f64, r_min: f64, t: f64) -> (f64, f64) {
+    let log_tdm = if tdm > 0.0 {
+        tdm.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let log_tdi = if tdi_s > 0.0 {
+        tdi_s.ln() + r_min * t
+    } else {
+        f64::NEG_INFINITY
+    };
+    normalized_weights(log_tdm, log_tdi)
 }
 
 impl System<f64, H20State> for H20System {
@@ -215,32 +284,33 @@ impl System<f64, H20State> for H20System {
         let lambda = self.lambda;
         let mu = self.mu;
         let y = self.y;
-        let (a, b, c, f, g, h, p, q, _) =
+        let (a, b, c, f, g, h, _, _, _) =
             ratios_at_derivative_time(lambda, mu, self.x, y, t, state);
-        let (r_i, r_d, inv_ei, inv_ed, _, _) = h20_scaling(lambda, mu, self.x, y, t);
+        let sc = h20_scaling(lambda, mu, self.x, y, t);
         let tdi_s = state[5];
         let tii_s = state[6];
         let tid_s = state[7];
         let tdd_s = state[8];
+        let (alpha, beta) = insertion_weights(state[2], tid_s, sc.r_min, t);
+        let (gamma, delta) = deletion_weights(state[3], tdi_s, sc.r_min, t);
         let denom = 1.0 - g * y;
-        let p_plus_q = p + q;
-        let hp_fpq = h * p + f * p_plus_q;
+        let hp_den = alpha * gamma + beta;
         let d0 = -a * (lambda + mu) + b * f * mu * (1.0 - y) / denom;
         let d1 = lambda * (a + c) - b * (f + h) * mu / denom;
-        let d2 = a * lambda - f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
-        let d3 = (f + h) * mu * (c * g * q + b * (p_plus_q - h * q)) / (hp_fpq * denom);
-        let dtdm = a * mu - b * f * mu * (1.0 - y) / denom
-            + f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
+        let d2 = a * lambda - f * mu * (c * delta + b) / (hp_den * denom);
+        let d3 = mu * (c * g * delta + b * (1.0 - h * delta)) / (hp_den * denom);
+        let dtdm =
+            a * mu - b * f * mu * (1.0 - y) / denom + f * mu * (c * delta + b) / (hp_den * denom);
         let dtmd = a * mu - lambda * c + b * mu * (f * y + h) / denom;
         dy[0] = d0; // TMM
         dy[1] = d1; // TMI
         dy[2] = d2; // TIM
         dy[3] = dtdm; // TDM
         dy[4] = dtmd; // TMD
-        dy[5] = d3 * inv_ed - r_d * tdi_s; // TDI / E_d
-        dy[6] = r_i - (d1 + d3) * inv_ei - r_i * tii_s; // TII / E_i
-        dy[7] = (d1 + d3 - d2) * inv_ei - r_i * tid_s; // TID / E_i
-        dy[8] = r_d - (dtdm + d3) * inv_ed - r_d * tdd_s; // TDD / E_d
+        dy[5] = d3 * sc.inv_emin - sc.r_min * tdi_s; // TDI / E_m
+        dy[6] = sc.r_i - (d1 + d3) * sc.inv_ei - sc.r_i * tii_s; // TII / E_i
+        dy[7] = (d1 + d3 - d2) * sc.inv_emin - sc.r_min * tid_s; // TID / E_m
+        dy[8] = sc.r_d - (dtdm + d3) * sc.inv_ed - sc.r_d * tdd_s; // TDD / E_d
     }
 }
 
@@ -258,20 +328,28 @@ fn ratios_at_derivative_time(
     let b = state[1];
     let c = state[4];
     if t > 0.0 {
-        let (_, _, inv_ei, inv_ed, denom_i, denom_d) = h20_scaling(lambda, mu, x, y, t);
+        let sc = h20_scaling(lambda, mu, x, y, t);
         let tim = state[2];
         let tdm = state[3];
         let tdi_s = state[5];
         let tii_s = state[6];
         let tid_s = state[7];
         let tdd_s = state[8];
-        let (f, g, h) = if denom_i > 0.0 {
-            (tim * inv_ei / denom_i, tii_s / denom_i, tid_s / denom_i)
+        let (f, g, h) = if sc.denom_i > 0.0 {
+            (
+                tim * sc.inv_ei / sc.denom_i,
+                tii_s / sc.denom_i,
+                tid_s * ((sc.r_min - sc.r_i) * t).exp() / sc.denom_i,
+            )
         } else {
             (1.0 - x, x, 0.0)
         };
-        let (p, q, r) = if denom_d > 0.0 {
-            (tdm * inv_ed / denom_d, tdi_s / denom_d, tdd_s / denom_d)
+        let (p, q, r) = if sc.denom_d > 0.0 {
+            (
+                tdm * sc.inv_ed / sc.denom_d,
+                tdi_s * ((sc.r_min - sc.r_d) * t).exp() / sc.denom_d,
+                tdd_s / sc.denom_d,
+            )
         } else {
             (1.0 - y, y, 0.0)
         };
@@ -607,22 +685,18 @@ mod private_tests {
     }
 
     fn unscaled_base_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 4] {
-        let (_, r_d, _, _, _, _) =
-            h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
-        [state[0], state[1], state[2], state[5] * (r_d * time).exp()]
+        let sc = h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
+        [state[0], state[1], state[2], state[5] / sc.inv_emin]
     }
 
     fn unscaled_extra_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 5] {
-        let (r_i, r_d, _, _, _, _) =
-            h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
-        let exp_i = (r_i * time).exp();
-        let exp_d = (r_d * time).exp();
+        let sc = h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
         [
             state[3],
             state[4],
-            state[6] * exp_i,
-            state[7] * exp_i,
-            state[8] * exp_d,
+            state[6] / sc.inv_ei,
+            state[7] / sc.inv_emin,
+            state[8] / sc.inv_ed,
         ]
     }
 
@@ -945,6 +1019,25 @@ mod private_tests {
         let t_max = machine.cache.borrow().as_ref().unwrap().t_max;
         assert!(t_max >= time);
         assert!(t_max < 2.0 * time);
+    }
+
+    #[rstest]
+    #[case(61.803_398_874_989_48, 1.0)]
+    #[case(1.0, 61.803_398_874_989_48)]
+    fn extreme_rate_ratios_remain_stable(#[case] lambda: f64, #[case] mu: f64) {
+        let params = H20Params::from_slice(&[lambda, mu, 0.5, 0.5]);
+        let time = 7.450_417_838_500_363;
+        let machine = H20Machine::default().for_edge(time, &params);
+        assert!(machine.ln_start_to_end().is_finite());
+        for src in 0..3 {
+            let mut has_finite_transition = false;
+            for dest in 0..3 {
+                let value = machine.ln_trans(src, dest);
+                assert!(!value.is_nan());
+                has_finite_transition |= value.is_finite();
+            }
+            assert!(has_finite_transition);
+        }
     }
 
     #[test]
