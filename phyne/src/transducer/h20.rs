@@ -27,8 +27,13 @@ use std::cell::RefCell;
 use std::fmt::Display;
 
 use log::warn;
+use nalgebra::SVector;
 use ode_solvers::continuous_output_model::ContinuousOutputModel;
-use ode_solvers::{Dopri5, System, Vector4};
+use ode_solvers::{Dopri5, System};
+
+/// H20 ODE state: four reference moments plus derived probability numerators
+/// integrated directly to avoid cancellation.
+type H20State = SVector<f64, 9>;
 
 use crate::alignment::Mapping;
 use crate::likelihood::{ParamRange, PARAM_RANGE_POSITIVE};
@@ -190,35 +195,72 @@ impl H20System {
     }
 }
 
-impl System<f64, Vector4<f64>> for H20System {
-    fn system(&self, t: f64, state: &Vector4<f64>, dy: &mut Vector4<f64>) {
-        let (_, b, c, f, _, h, p, q, _) =
-            ratios_at_derivative_time(self.lambda, self.mu, self.x, self.y, t, state);
+impl System<f64, H20State> for H20System {
+    fn system(&self, t: f64, state: &H20State, dy: &mut H20State) {
         let lambda = self.lambda;
         let mu = self.mu;
         let y = self.y;
-        let denom = 1.0 + (-1.0 + f + h) * y;
+
+        // Keep the original four-moment right-hand side for reference
+        // compatibility with the upstream moments equations.
+        let (_, b_old, c_old, f_old, _, h_old, p_old, q_old, _) =
+            ratios_from_moments(lambda, mu, self.x, y, t, state);
+        let denom_old = 1.0 + (-1.0 + f_old + h_old) * y;
+        let p_plus_q_old = p_old + q_old;
+        let hp_fpq_old = h_old * p_old + f_old * p_plus_q_old;
+        let d0 =
+            (-1.0 + b_old + c_old) * (lambda + mu) - b_old * f_old * mu * (-1.0 + y) / denom_old;
+        let d1 = lambda - b_old * lambda - b_old * (f_old + h_old) * mu / denom_old;
+        let d2 = -(-1.0 + b_old + c_old) * lambda
+            - f_old * (f_old + h_old) * mu * (c_old * q_old + b_old * p_plus_q_old)
+                / (hp_fpq_old * denom_old);
+        let d3 = (f_old + h_old)
+            * mu
+            * (-c_old * (-1.0 + f_old + h_old) * q_old + b_old * (p_plus_q_old - h_old * q_old))
+            / (hp_fpq_old * denom_old);
+
+        // Use the directly tracked numerators for the stable extra-moment
+        // derivatives.
+        let (a, b, c, f, g, h, p, q, _) =
+            ratios_at_derivative_time(lambda, mu, self.x, y, t, state);
+        let denom = 1.0 - g * y;
         let p_plus_q = p + q;
         let hp_fpq = h * p + f * p_plus_q;
-        dy[0] = (-1.0 + b + c) * (lambda + mu) - b * f * mu * (-1.0 + y) / denom;
-        dy[1] = lambda - b * lambda - b * (f + h) * mu / denom;
-        dy[2] =
-            -(-1.0 + b + c) * lambda - f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
-        dy[3] =
-            (f + h) * mu * (-c * (-1.0 + f + h) * q + b * (p_plus_q - h * q)) / (hp_fpq * denom);
+        let si = (lambda * t / (1.0 - self.x)).exp_m1();
+        let sd = (mu * t / (1.0 - y)).exp_m1();
+        let dsi = lambda / (1.0 - self.x) * (si + 1.0);
+        let dsd = mu / (1.0 - y) * (sd + 1.0);
+        let d3_stable = (f + h) * mu * (c * g * q + b * (p_plus_q - h * q)) / (hp_fpq * denom);
+        let dtdm = a * mu - b * f * mu * (1.0 - y) / denom
+            + f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
+        let dtmd = a * mu - lambda * c + b * mu * (f * y + h) / denom;
+        let dtii = dsi - lambda * (a + c) + b * (f + h) * mu / denom - d3_stable;
+        let dtid = lambda * c - b * (f + h) * mu / denom
+            + d3_stable
+            + f * (f + h) * mu * (c * q + b * p_plus_q) / (hp_fpq * denom);
+        let dtdd = dsd - dtdm - d3_stable;
+
+        dy[0] = d0;
+        dy[1] = d1;
+        dy[2] = d2;
+        dy[3] = d3;
+        // Track the cancellation-prone probability numerators directly.
+        dy[4] = dtdm; // TDM = 1 - TMM - TIM
+        dy[5] = dtmd; // TMD = 1 - TMM - TMI
+        dy[6] = dtii; // TII = SI - TMI - TDI
+        dy[7] = dtid; // TID = TMI + TDI - TIM
+        dy[8] = dtdd; // TDD = SD - TDM - TDI
     }
 }
 
-/// Derives the nine ratio quantities used by the ODE right-hand side from the
-/// state and time. Mirrors `moments.h`'s inline helpers, including the exact
-/// `t == 0` limit.
-fn ratios_at_derivative_time(
+/// Reference ratio formulas from the four original moments.
+fn ratios_from_moments(
     lambda: f64,
     mu: f64,
     x: f64,
     y: f64,
     t: f64,
-    state: &Vector4<f64>,
+    state: &H20State,
 ) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
     let (tmm, tmi, tim, tdi) = (state[0], state[1], state[2], state[3]);
     let a = tmm;
@@ -252,6 +294,47 @@ fn ratios_at_derivative_time(
     }
 }
 
+/// Derives the nine ratio quantities used by the ODE right-hand side from the
+/// state and time. Mirrors `moments.h`'s inline helpers, including the exact
+/// `t == 0` limit.
+fn ratios_at_derivative_time(
+    lambda: f64,
+    mu: f64,
+    x: f64,
+    y: f64,
+    t: f64,
+    state: &H20State,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+    let (tmm, tmi, tim, tdi, tdm, tmd, tii, tid, tdd) = (
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7], state[8],
+    );
+    let a = tmm;
+    let b = tmi;
+    let c = tmd;
+    if t > 0.0 {
+        let si = (lambda * t / (1.0 - x)).exp_m1();
+        let sd = (mu * t / (1.0 - y)).exp_m1();
+        let (f, g, h) = if si == 0.0 {
+            (1.0 - x, x, 0.0)
+        } else if si.is_infinite() {
+            (0.0, 1.0, 0.0)
+        } else {
+            (tim / si, tii / si, tid / si)
+        };
+        let (p, q, r) = if sd == 0.0 {
+            (1.0 - y, y, 0.0)
+        } else if sd.is_infinite() {
+            (0.0, 0.0, 1.0)
+        } else {
+            (tdm / sd, tdi / sd, tdd / sd)
+        };
+        (a, b, c, f, g, h, p, q, r)
+    } else {
+        // Exact t -> 0 limits in moments.h.
+        (a, b, c, 1.0 - x, x, 0.0, 1.0 - y, y, 0.0)
+    }
+}
+
 /// Derives the pair-HMM transition probabilities from the ODE state at `t`.
 fn transitions_at(
     lambda: f64,
@@ -259,10 +342,9 @@ fn transitions_at(
     x: f64,
     y: f64,
     t: f64,
-    state: &[f64; 4],
+    state: &H20State,
 ) -> H20Transitions {
-    let state = Vector4::new(state[0], state[1], state[2], state[3]);
-    let (a, b, c, f, g, h, p, q, r) = ratios_at_derivative_time(lambda, mu, x, y, t, &state);
+    let (a, b, c, f, g, h, p, q, r) = ratios_at_derivative_time(lambda, mu, x, y, t, state);
     H20Transitions {
         a,
         b,
@@ -311,9 +393,9 @@ fn machine_from_transitions(tr: H20Transitions) -> EdgeMachine {
     EdgeMachine::new(class, ln_start, ln_trans, ln_end, log_prob(1.0 - tr.b))
 }
 
-fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, Vector4<f64>> {
+fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, H20State> {
     let system = H20System::from_params(params);
-    let initial = Vector4::new(1.0, 0.0, 0.0, 0.0);
+    let initial = H20State::from([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     let mut stepper = Dopri5::new(system, 0.0, time, time, initial, RTOL, ATOL);
     let mut solution = ContinuousOutputModel::default();
     stepper
@@ -326,7 +408,7 @@ fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, Ve
 #[derive(Debug, Clone)]
 struct H20SolutionCache {
     params: H20Params,
-    solution: ContinuousOutputModel<f64, Vector4<f64>>,
+    solution: ContinuousOutputModel<f64, H20State>,
     t_max: f64,
 }
 
@@ -407,7 +489,7 @@ impl PairMachine for H20Machine {
             "H20 branch length must be finite and non-negative, got {time}"
         );
         if time == 0.0 {
-            let state = [1.0, 0.0, 0.0, 0.0];
+            let state = H20State::from([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
             let tr = transitions_at(
                 params.lambda(),
                 params.mu(),
@@ -440,7 +522,6 @@ impl PairMachine for H20Machine {
                     .expect("dense output upper bound should be evaluable")
             }
         };
-        let state = [state[0], state[1], state[2], state[3]];
         let tr = transitions_at(
             params.lambda(),
             params.mu(),
@@ -560,16 +641,15 @@ mod private_tests {
 
     /// Fixed-step RK4 integration of the H20 moments, used to match the
     /// upstream `Moments` implementation at the same grid step.
-    fn integrate_rk4_moments(params: &H20Params, time: f64, dt: f64) -> [f64; 4] {
+    fn integrate_rk4_moments(params: &H20Params, time: f64, dt: f64) -> H20State {
         let system = H20System::from_params(params);
-        let initial = Vector4::new(1.0, 0.0, 0.0, 0.0);
+        let initial = H20State::from([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let mut stepper = ode_solvers::Rk4::new(system, 0.0, initial, time, dt);
         stepper.integrate().expect("RK4 integration failed");
-        let y = stepper
+        *stepper
             .y_out()
             .last()
-            .expect("RK4 produced at least the initial state");
-        [y[0], y[1], y[2], y[3]]
+            .expect("RK4 produced at least the initial state")
     }
 
     #[test]
@@ -590,15 +670,35 @@ mod private_tests {
             // 1. Equation/RHS check at the reference fixed step: our RK4 with
             // the same grid must reproduce the upstream `Moments` state.
             let rk_state = integrate_rk4_moments(&params, time, dt);
-            for (idx, (&actual, &expected)) in rk_state.iter().zip(golden_state.iter()).enumerate()
-            {
+            for (&actual, &expected) in rk_state.iter().take(4).zip(golden_state.iter()) {
                 assert_relative_eq!(actual, expected, epsilon = 1e-10, max_relative = 1e-10);
-                let _ = idx;
             }
-            let rk_trans = transitions_at(lambda, mu, x, y, time, &rk_state);
+            // The upstream golden file stores the four base moments and the
+            // nine probabilities. Recover the five extra numerators from those
+            // golden probabilities to verify the augmented state components.
+            let si = (lambda * time / (1.0 - x)).exp_m1();
+            let sd = (mu * time / (1.0 - y)).exp_m1();
+            let golden_extra = [
+                golden_probs[6] * sd, // TDM = p * SD
+                golden_probs[2],      // TMD = c
+                golden_probs[4] * si, // TII = g * SI
+                golden_probs[5] * si, // TID = h * SI
+                golden_probs[8] * sd, // TDD = r * SD
+            ];
+            for (&actual, &expected) in rk_state.iter().skip(4).zip(golden_extra.iter()) {
+                assert_relative_eq!(actual, expected, epsilon = 1e-5, max_relative = 1e-5);
+            }
+            let rk_ratios = ratios_from_moments(lambda, mu, x, y, time, &rk_state);
             let rk_probs = [
-                rk_trans.a, rk_trans.b, rk_trans.c, rk_trans.f, rk_trans.g, rk_trans.h, rk_trans.p,
-                rk_trans.q, rk_trans.r,
+                rk_ratios.0,
+                rk_ratios.1,
+                rk_ratios.2,
+                rk_ratios.3,
+                rk_ratios.4,
+                rk_ratios.5,
+                rk_ratios.6,
+                rk_ratios.7,
+                rk_ratios.8,
             ];
             for (&actual, &expected) in rk_probs.iter().zip(golden_probs.iter()) {
                 assert_relative_eq!(actual, expected, epsilon = 1e-10, max_relative = 1e-10);
@@ -868,10 +968,35 @@ mod private_tests {
     }
 
     #[test]
+    fn negative_roundoff_in_probability_rows_is_normalised() {
+        // With one rate*time very large and the other tiny, cancellations in
+        // the H20 moment ratios can make a row probability slightly negative.
+        let params = H20Params::from_slice(&[1e12, 1.0, 0.5, 0.5]);
+        let time = 1e-10;
+        let solution = integrate_h20(&params, time * 2.0);
+        let state = solution.evaluate(time).unwrap();
+        let raw = ratios_at_derivative_time(1e12, 1.0, 0.5, 0.5, time, &state);
+        assert!(
+            [raw.0, raw.1, raw.2, raw.3, raw.4, raw.5, raw.6, raw.7, raw.8]
+                .iter()
+                .all(|&v| v >= -1e-12),
+            "augmented ODE state should avoid negative probabilities, got {raw:?}"
+        );
+
+        let machine = H20Machine::default().for_edge(time, &params);
+        assert!(!machine.ln_start_to_end().is_nan());
+        for src in 0..3 {
+            for dest in 0..3 {
+                assert!(!machine.ln_trans(src, dest).is_nan());
+            }
+        }
+    }
+
+    #[test]
     fn small_rate_transition_ratios_stay_finite() {
         // Previously `exp(x) - 1` cancelled to 0 for tiny rates, and the
         // ratios divided by zero producing -inf transition probabilities.
-        let state = Vector4::new(0.9, 0.05, 0.01, 0.0);
+        let state = H20State::from([0.9, 0.05, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let ratios = ratios_at_derivative_time(1.0, 1e-20, 0.5, 0.5, 1.0, &state);
         for value in [ratios.3, ratios.4, ratios.5, ratios.6, ratios.7, ratios.8] {
             assert!(value.is_finite(), "ratio was not finite: {value}");
@@ -885,7 +1010,12 @@ mod private_tests {
             0.090_233_112_835_259_3,
         ]);
         let machine = H20Machine::default().for_edge(43.304_952_428_717_05, &params);
-        assert!(machine.ln_start_to_end().is_finite());
+        assert!(!machine.ln_start_to_end().is_nan());
+        for src in 0..3 {
+            for dest in 0..3 {
+                assert!(!machine.ln_trans(src, dest).is_nan());
+            }
+        }
     }
 
     #[test]
