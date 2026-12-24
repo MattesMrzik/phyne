@@ -345,9 +345,9 @@ impl Default for H20Machine {
 
 impl Clone for H20Machine {
     fn clone(&self) -> Self {
-        // The cache is derived from the parameters passed to `for_edge`; a
-        // fresh cache produces identical machines.
-        Self::default()
+        Self {
+            cache: RefCell::new(self.cache.borrow().clone()),
+        }
     }
 }
 
@@ -360,6 +360,37 @@ impl std::fmt::Debug for H20Machine {
 impl Display for H20Machine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "H20 machine")
+    }
+}
+
+impl H20Machine {
+    /// Ensures the cached dense solution covers `time` for `params`.
+    ///
+    /// The solution is integrated to twice the largest requested time and is only
+    /// replaced when the parameters change or a time larger than the cached
+    /// horizon is requested. The horizon never shrinks.
+    fn ensure_solution(&self, time: f64, params: &H20Params) {
+        assert!(
+            time.is_finite() && time >= 0.0,
+            "H20 branch length must be finite and non-negative, got {time}"
+        );
+        if time == 0.0 {
+            return;
+        }
+        let mut cache = self.cache.borrow_mut();
+        let needs_solution = match cache.as_ref() {
+            Some(entry) => entry.params != *params || time > entry.t_max,
+            None => true,
+        };
+        if needs_solution {
+            let horizon = time * 2.0;
+            let solution = integrate_h20(params, horizon);
+            *cache = Some(H20SolutionCache {
+                params: *params,
+                solution,
+                t_max: horizon,
+            });
+        }
     }
 }
 
@@ -384,24 +415,27 @@ impl PairMachine for H20Machine {
             return machine_from_transitions(tr);
         }
 
-        let mut cache = self.cache.borrow_mut();
-        let needs_solution = match cache.as_ref() {
-            Some(entry) => entry.params != *params || time > entry.t_max,
-            None => true,
-        };
-        if needs_solution {
-            let solution = integrate_h20(params, time);
-            *cache = Some(H20SolutionCache {
-                params: *params,
-                solution,
-                t_max: time,
-            });
-        }
+        self.ensure_solution(time, params);
+        let cache = self.cache.borrow();
         let entry = cache.as_ref().expect("cache was populated above");
-        let state = entry
-            .solution
-            .evaluate(time)
-            .expect("cached H20 solution covers the requested branch length");
+        let state = match entry.solution.evaluate(time) {
+            Some(state) => state,
+            None => {
+                // ode_solvers 0.6.2 can leave the dense output ending one ULP
+                // below the horizon it was integrated to. Evaluate at the
+                // stored upper bound instead of re-integrating; the time
+                // difference is negligible compared with the ODE tolerance.
+                let (_, upper) = entry.solution.bounds();
+                debug_assert!(
+                    time >= upper && time - upper <= upper.abs() * 1e-12 + f64::EPSILON,
+                    "H20 dense output ending at {upper} does not cover time {time}"
+                );
+                entry
+                    .solution
+                    .evaluate(upper)
+                    .expect("dense output upper bound should be evaluable")
+            }
+        };
         let state = [state[0], state[1], state[2], state[3]];
         let tr = transitions_at(
             params.lambda(),
@@ -412,6 +446,10 @@ impl PairMachine for H20Machine {
             &state,
         );
         machine_from_transitions(tr)
+    }
+
+    fn prepare_max_time(&self, max_time: f64, params: &H20Params) {
+        self.ensure_solution(max_time, params);
     }
 }
 
@@ -790,6 +828,99 @@ mod private_tests {
             ),
             f64::NEG_INFINITY
         );
+    }
+
+    #[test]
+    fn for_edge_handles_dense_output_endpoint_gap() {
+        let params = H20Params::default();
+        let time: f64 = 0.5;
+        // Simulate the ode_solvers 0.6.2 state where the cached dense output
+        // ends slightly below the horizon recorded as t_max.
+        let upper_time = time * (1.0 - 1e-13);
+        let solution = integrate_h20(&params, upper_time);
+        assert!(solution.evaluate(time).is_none());
+
+        let machine = H20Machine::default();
+        *machine.cache.borrow_mut() = Some(H20SolutionCache {
+            params,
+            solution,
+            t_max: time,
+        });
+
+        let result = machine.for_edge(time, &params);
+        let fresh = H20Machine::default().for_edge(time, &params);
+        assert!(result.ln_start_to_end().is_finite());
+        for src in 0..3 {
+            for dest in 0..3 {
+                let a = result.ln_trans(src, dest);
+                let b = fresh.ln_trans(src, dest);
+                if a == f64::NEG_INFINITY || b == f64::NEG_INFINITY {
+                    assert_eq!(a, b);
+                } else {
+                    assert_relative_eq!(a, b, epsilon = 1e-8, max_relative = 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clone_preserves_solution_cache() {
+        let params = H20Params::default();
+        let machine = H20Machine::default();
+        let _ = machine.for_edge(0.5, &params);
+        let original_t_max = machine.cache.borrow().as_ref().map(|entry| entry.t_max);
+
+        let cloned = machine.clone();
+        let cloned_t_max = cloned.cache.borrow().as_ref().map(|entry| entry.t_max);
+        assert_eq!(cloned_t_max, original_t_max);
+        assert_eq!(
+            cloned.for_edge(0.25, &params),
+            machine.for_edge(0.25, &params)
+        );
+    }
+
+    #[test]
+    fn cache_horizon_is_twice_max_and_never_shrinks() {
+        let params = H20Params::default();
+        let machine = H20Machine::default();
+
+        let _ = machine.for_edge(0.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 1.0);
+
+        // Within the 2x horizon: no re-integration.
+        let _ = machine.for_edge(0.75, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 1.0);
+
+        // Exceeds the cached horizon: re-integrate to 2 * new max.
+        let _ = machine.for_edge(1.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 3.0);
+
+        // Shrinking branch lengths never shrinks the horizon.
+        let _ = machine.for_edge(0.25, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 3.0);
+        let _ = machine.for_edge(2.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 3.0);
+
+        let _ = machine.for_edge(3.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 7.0);
+    }
+
+    #[test]
+    fn prepare_max_time_uses_same_horizon_policy() {
+        let params = H20Params::default();
+        let machine = H20Machine::default();
+
+        machine.prepare_max_time(1.0, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 2.0);
+
+        machine.prepare_max_time(1.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 2.0);
+
+        machine.prepare_max_time(2.5, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 5.0);
+
+        machine.prepare_max_time(1.0, &params);
+        assert_eq!(machine.cache.borrow().as_ref().unwrap().t_max, 5.0);
     }
 
     #[test]

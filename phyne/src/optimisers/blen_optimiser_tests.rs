@@ -1,16 +1,35 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use approx::assert_relative_eq;
+use approx::{assert_abs_diff_eq, assert_relative_eq};
 
-use crate::alignment::{Alignment, Sequences, MSA};
+use crate::alignment::{Alignment, AncestralAlignment, Sequences, MASA, MSA};
 use crate::alphabets::Alphabet;
 use crate::likelihood::TreeSearchCost;
 use crate::optimisers::{BranchOptimiser, StopCondition};
 use crate::phylo_info::{PhyloInfo, PhyloInfoBuilder as PIB};
 use crate::pip_model::{PIPCostBuilder as PIPCB, PIPModel};
 use crate::substitution_models::{dna_models::*, SubstModel, SubstitutionCostBuilder as SCB, WAG};
+use crate::transducer::{H20Transducer, TransducerIndelCostBuilder};
 use crate::{record_wo_desc as record, tree, DEFAULT_EPSILON};
+
+#[test]
+fn branch_opt_h20_cost_consistency_and_endpoint_gap() {
+    let tree = tree!("(A:0.5,B:0.5)R;");
+    let seqs = Sequences::new_unchecked(vec![
+        record!("R", b"A-AAA"),
+        record!("A", b"AAA-A"),
+        record!("B", b"A-AAA"),
+    ]);
+    let phylo = MASA::from_aligned_with_ancestral(seqs, tree).unwrap();
+    let model = H20Transducer::new(&[1.0, 1.0, 0.5, 0.5]);
+    let cost = TransducerIndelCostBuilder::new(model, phylo).build();
+
+    let o = BranchOptimiser::new(cost).run().unwrap();
+
+    assert!(o.final_cost.is_finite());
+    assert_abs_diff_eq!(o.cost.cost(), o.final_cost, epsilon = 1e-10);
+}
 
 #[test]
 fn branch_opt_likelihood_increase_pip() {

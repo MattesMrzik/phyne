@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fmt::Display;
 use std::num::NonZeroU64;
 
+use approx::abs_diff_eq;
 use argmin::core::{CostFunction, Executor, IterState, State};
 use argmin::solver::brent::BrentOpt;
 use log::{debug, info};
@@ -60,7 +61,11 @@ impl<C: TreeSearchCost + Clone + Display> BranchOptimiser<C> {
             curr_cost = self.single_optimisation_iteration()?;
             delta = curr_cost - prev_cost;
             costs.push(curr_cost);
-            debug_assert_eq!(curr_cost, self.c.clone().cost());
+            debug_assert!(abs_diff_eq!(
+                curr_cost,
+                self.c.clone().cost(),
+                epsilon = 1e-10
+            ));
         }
 
         info!("Done optimising branch lengths");

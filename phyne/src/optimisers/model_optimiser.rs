@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fmt::Display;
 
+use approx::abs_diff_eq;
 use argmin::core::{CostFunction, Executor, IterState, State};
 use argmin::solver::brent::BrentOpt;
 use log::{debug, info, warn};
@@ -62,7 +63,11 @@ impl<C: ModelSearchCost + Display + Clone> ModelOptimiser<C> {
             costs.push(curr_cost);
         }
 
-        debug_assert_eq!(curr_cost, self.c.clone().cost());
+        debug_assert!(abs_diff_eq!(
+            curr_cost,
+            self.c.clone().cost(),
+            epsilon = 1e-10
+        ));
         info!("Done optimising model parameters");
         info!("Final cost: {curr_cost}, achieved in {iterations} iteration(s)");
 
@@ -113,7 +118,11 @@ impl<C: ModelSearchCost + Display + Clone> ModelOptimiser<C> {
             }
             self.c.set_param(param, param_opt.value);
             curr_cost = param_opt.final_cost;
-            debug_assert_eq!(curr_cost, self.c.clone().cost());
+            debug_assert!(abs_diff_eq!(
+                curr_cost,
+                self.c.clone().cost(),
+                epsilon = 1e-10
+            ));
             debug!(
                 "Optimised parameter {param:?} to value {} with cost {curr_cost}",
                 param_opt.value

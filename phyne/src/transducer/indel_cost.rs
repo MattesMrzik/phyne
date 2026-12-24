@@ -91,6 +91,7 @@ impl TransducerModelInfo {
         model: &T,
         nodes: &[NodeIdx],
     ) -> Vec<(NodeIdx, EdgeMachine)> {
+        model.prepare_max_time(max_tree_blen(&phylo.tree));
         let mut keys: Vec<NodeIdx> = Vec::new();
         for node in nodes {
             if node != &phylo.tree.root && !keys.contains(node) {
@@ -196,6 +197,7 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCost<T, AA> {
     /// Computes the ln likelihood by summing the root prior and every edge
     /// conditional, recomputing any invalidated temporary values.
     pub fn logl(&self) -> f64 {
+        self.model.prepare_max_time(max_tree_blen(&self.phylo.tree));
         for node in self.phylo.tree.postorder() {
             self.set_node(node);
         }
@@ -229,6 +231,14 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCost<T, AA> {
     pub fn reestimate_pair(&mut self, v1: &NodeIdx, v2: &NodeIdx) -> Result<SetReestimateResult> {
         Reestimator::new(self).reestimate_pair(v1, v2)
     }
+}
+
+/// Returns the maximum branch length among all non-root nodes in `tree`.
+fn max_tree_blen(tree: &Tree) -> f64 {
+    tree.iter()
+        .filter(|node| node.idx != tree.root)
+        .map(|node| node.blen)
+        .fold(0.0, f64::max)
 }
 
 /// Returns the mapping of `node` (its ancestral mapping for internal nodes, its

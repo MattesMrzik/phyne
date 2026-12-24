@@ -55,6 +55,10 @@ pub trait PairMachine: Clone + Display {
 
     /// Builds the conditional [`EdgeMachine`] for a branch of length `time`.
     fn for_edge(&self, time: f64, params: &Self::Params) -> EdgeMachine;
+
+    /// Optionally precomputes and caches shared resources for edge machines up to
+    /// a maximum branch length.
+    fn prepare_max_time(&self, _max_time: f64, _params: &Self::Params) {}
 }
 
 /// A pluggable evolutionary indel model represented as a conditionally-normalised
@@ -91,6 +95,12 @@ pub trait Transducer: Clone + Display {
     /// Builds the edge machine for a branch of length `time`.
     fn edge_machine(&self, time: f64) -> EdgeMachine {
         self.pair_machine().for_edge(time, self.params())
+    }
+
+    /// Optionally precomputes shared edge-machine resources up to `max_time`.
+    fn prepare_max_time(&self, max_time: f64) {
+        self.pair_machine()
+            .prepare_max_time(max_time, self.params());
     }
 
     /// Log prior of the root sequence.

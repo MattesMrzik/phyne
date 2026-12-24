@@ -1,5 +1,6 @@
 use std::fmt::Display;
 
+use approx::abs_diff_eq;
 use itertools::Itertools;
 use log::{debug, info};
 use rand::{Rng, SeedableRng};
@@ -141,7 +142,11 @@ where
             curr_cost = self.single_optimisation_iteration()?;
             delta = curr_cost - prev_cost;
             costs.push(curr_cost);
-            debug_assert_eq!(curr_cost, self.c.clone().cost());
+            debug_assert!(abs_diff_eq!(
+                curr_cost,
+                self.c.clone().cost(),
+                epsilon = 1e-10
+            ));
         }
 
         info!("Done optimising tree topology");
