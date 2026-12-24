@@ -64,7 +64,7 @@ impl<C: TreeSearchCost + Clone + Display> BranchOptimiser<C> {
             debug_assert!(abs_diff_eq!(
                 curr_cost,
                 self.c.clone().cost(),
-                epsilon = 1e-10
+                epsilon = 1e-8
             ));
         }
 

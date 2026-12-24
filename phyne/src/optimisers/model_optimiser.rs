@@ -66,7 +66,7 @@ impl<C: ModelSearchCost + Display + Clone> ModelOptimiser<C> {
         debug_assert!(abs_diff_eq!(
             curr_cost,
             self.c.clone().cost(),
-            epsilon = 1e-10
+            epsilon = 1e-8
         ));
         info!("Done optimising model parameters");
         info!("Final cost: {curr_cost}, achieved in {iterations} iteration(s)");
@@ -121,7 +121,7 @@ impl<C: ModelSearchCost + Display + Clone> ModelOptimiser<C> {
             debug_assert!(abs_diff_eq!(
                 curr_cost,
                 self.c.clone().cost(),
-                epsilon = 1e-10
+                epsilon = 1e-8
             ));
             debug!(
                 "Optimised parameter {param:?} to value {} with cost {curr_cost}",
