@@ -225,23 +225,27 @@ fn ratios_at_derivative_time(
     let b = tmi;
     let c = 1.0 - tmm - tmi;
     if t > 0.0 {
-        let si = (lambda * t / (1.0 - x)).exp() - 1.0;
-        let sd = (mu * t / (1.0 - y)).exp() - 1.0;
-        let tii = si - tmi - tdi;
-        let tid = tmi + tdi - tim;
-        let tdm = 1.0 - tmm - tim;
-        let tdd = sd + tmm + tim - tdi - 1.0;
-        (
-            a,
-            b,
-            c,
-            tim / si,
-            tii / si,
-            tid / si,
-            tdm / sd,
-            tdi / sd,
-            tdd / sd,
-        )
+        let si = (lambda * t / (1.0 - x)).exp_m1();
+        let sd = (mu * t / (1.0 - y)).exp_m1();
+        let (f, g, h) = if si == 0.0 {
+            (1.0 - x, x, 0.0)
+        } else if si.is_infinite() {
+            (0.0, 1.0, 0.0)
+        } else {
+            let tii = si - tmi - tdi;
+            let tid = tmi + tdi - tim;
+            (tim / si, tii / si, tid / si)
+        };
+        let (p, q, r) = if sd == 0.0 {
+            (1.0 - y, y, 0.0)
+        } else if sd.is_infinite() {
+            (0.0, 0.0, 1.0)
+        } else {
+            let tdm = 1.0 - tmm - tim;
+            let tdd = sd + tmm + tim - tdi - 1.0;
+            (tdm / sd, tdi / sd, tdd / sd)
+        };
+        (a, b, c, f, g, h, p, q, r)
     } else {
         // Exact t -> 0 limits in moments.h.
         (a, b, c, 1.0 - x, x, 0.0, 1.0 - y, y, 0.0)
@@ -278,7 +282,7 @@ fn log_prob(value: f64) -> f64 {
     } else {
         // Probabilities should be non-negative; tiny negative round-off is
         // treated as an exact zero.
-        debug_assert!(value >= -1e-12, "negative transition probability: {value}");
+        debug_assert!(value >= -1e-8, "negative transition probability: {value}");
         f64::NEG_INFINITY
     }
 }
@@ -861,6 +865,27 @@ mod private_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_rate_transition_ratios_stay_finite() {
+        // Previously `exp(x) - 1` cancelled to 0 for tiny rates, and the
+        // ratios divided by zero producing -inf transition probabilities.
+        let state = Vector4::new(0.9, 0.05, 0.01, 0.0);
+        let ratios = ratios_at_derivative_time(1.0, 1e-20, 0.5, 0.5, 1.0, &state);
+        for value in [ratios.3, ratios.4, ratios.5, ratios.6, ratios.7, ratios.8] {
+            assert!(value.is_finite(), "ratio was not finite: {value}");
+        }
+
+        // ODE round-off can produce a tiny negative transition probability.
+        let params = H20Params::from_slice(&[
+            1.043_889_731_046_296_5,
+            0.000_251_351_428_865_637_15,
+            0.441_311_560_019_515_55,
+            0.090_233_112_835_259_3,
+        ]);
+        let machine = H20Machine::default().for_edge(43.304_952_428_717_05, &params);
+        assert!(machine.ln_start_to_end().is_finite());
     }
 
     #[test]
