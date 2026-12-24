@@ -409,13 +409,15 @@ fn machine_from_transitions(tr: H20Transitions) -> EdgeMachine {
         log_prob(tr.r),
     ];
     // H20 supplementary finite-sequence heuristic: end weights 1-b from Match,
-    // 1-g from Insert, 1-q from Delete.
+    // 1-g from Insert, 1-q from Delete. Since the Match row sums to one, use
+    // a+c instead of 1-b to avoid cancellation when b is close to one.
+    let match_end = tr.a + tr.c;
     let ln_end = vec![
-        log_prob(1.0 - tr.b),
+        log_prob(match_end),
         log_prob(1.0 - tr.g),
         log_prob(1.0 - tr.q),
     ];
-    EdgeMachine::new(class, ln_start, ln_trans, ln_end, log_prob(1.0 - tr.b))
+    EdgeMachine::new(class, ln_start, ln_trans, ln_end, log_prob(match_end))
 }
 
 fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, H20State> {
@@ -1038,6 +1040,32 @@ mod private_tests {
             }
             assert!(has_finite_transition);
         }
+    }
+
+    #[test]
+    fn match_end_weight_avoids_one_minus_b_cancellation() {
+        let tr = H20Transitions {
+            a: 1e-15,
+            b: 1.0 + 1e-15,
+            c: 1.5e-15,
+            f: 0.1,
+            g: 0.2,
+            h: 0.3,
+            p: 0.4,
+            q: 0.5,
+            r: 0.6,
+        };
+        assert!(1.0 - tr.b < 0.0);
+        let machine = machine_from_transitions(tr);
+        let expected = (tr.a + tr.c).ln();
+        assert!(machine.ln_end(0).is_finite());
+        assert_relative_eq!(machine.ln_end(0), expected, epsilon = 1e-12);
+        assert_relative_eq!(machine.ln_start_to_end(), expected, epsilon = 1e-12);
+
+        let params = H20Params::from_slice(&[50.105_971_129_540_116, 1.0, 0.5, 0.5]);
+        let machine = H20Machine::default().for_edge(0.67, &params);
+        assert!(machine.ln_end(0).is_finite());
+        assert!(machine.ln_start_to_end().is_finite());
     }
 
     #[test]
