@@ -1231,6 +1231,77 @@ mod private_tests {
         }
     }
 
+    #[rstest]
+    #[case(0.1, 0.2)]
+    #[case(0.5, 1.1)]
+    #[case(0.01, 1.0)]
+    fn tkf91_limit_cost_matches_tkf91_indel_cost(#[case] lambda: f64, #[case] mu: f64) {
+        use crate::likelihood::ModelSearchCost;
+        use crate::tkf_model::{TKF91IndelModel, TKFIndelCostBuilder};
+        use crate::transducer::TransducerIndelCostBuilder;
+
+        let cases = [
+            (
+                tree!("(A:0.5,B:0.5)R;"),
+                vec![
+                    record!("R", b"A-AAA"),
+                    record!("A", b"AAA-A"),
+                    record!("B", b"A-AAA"),
+                ],
+            ),
+            (
+                tree!("(A:0.5,B:0.5)R;"),
+                vec![
+                    record!("R", b"AAAA"),
+                    record!("A", b"AAAA"),
+                    record!("B", b"AAAA"),
+                ],
+            ),
+            (
+                tree!("(A:0.5,B:0.5)R;"),
+                vec![
+                    record!("R", b"AAA"),
+                    record!("A", b"AAA"),
+                    record!("B", b"AAA"),
+                ],
+            ),
+            (
+                tree!("((A:0.2,B:0.3)I:0.4,C:0.6)R;"),
+                vec![
+                    record!("R", b"A-AAA"),
+                    record!("I", b"AAAAA"),
+                    record!("A", b"A-A-A"),
+                    record!("B", b"AAAAA"),
+                    record!("C", b"A-AAA"),
+                ],
+            ),
+        ];
+        for (tree, seqs) in cases {
+            let phylo =
+                MASA::from_aligned_with_ancestral(Sequences::new_unchecked(seqs), tree).unwrap();
+            // H20 has a zero root prior, so in the TKF91 limit it equals the
+            // TKF91 joint cost with the root-sequence prior removed.
+            let root_mapping = phylo.msa.ancestral_map(&phylo.tree.root);
+            let root_len = root_mapping.iter().filter(|v| v.is_some()).count() as f64;
+            let root_prior = (1.0 - lambda / mu).ln() + root_len * (lambda / mu).ln();
+
+            let h20 = H20Transducer::new(&[lambda, mu, 0.0, 0.0]);
+            let h20_cost = TransducerIndelCostBuilder::new(h20, phylo.clone()).build();
+            let h20_logl = h20_cost.logl();
+
+            let tkf = TKF91IndelModel::new(&[lambda, mu]).unwrap();
+            let tkf_cost = TKFIndelCostBuilder::new(tkf, phylo).build();
+            let tkf_conditional_logl = ModelSearchCost::cost(&tkf_cost) - root_prior;
+
+            assert_relative_eq!(
+                h20_logl,
+                tkf_conditional_logl,
+                epsilon = 1e-9,
+                max_relative = 1e-9
+            );
+        }
+    }
+
     #[test]
     fn raw_high_precision_oracle_matches_transition_logs() {
         let csv = include_str!("../../data/transducer/h20/raw_oracle_golden.csv");
