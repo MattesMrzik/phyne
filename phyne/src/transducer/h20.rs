@@ -31,13 +31,16 @@ use nalgebra::SVector;
 use ode_solvers::continuous_output_model::ContinuousOutputModel;
 use ode_solvers::{Dopri5, System};
 
-/// H20 ODE state with exponentially growing moments rescaled by their
-/// insertion/deletion growth factors.
+/// H20 ODE state with exponentially growing and decaying moments rescaled.
 ///
 /// Layout:
-/// `[TMM, TMI, TIM, TDM, TMD, TDI/E_m, TII/E_i, TID/E_m, TDD/E_d]`
-/// where `E_i = exp(lambda*t/(1-x))`, `E_d = exp(mu*t/(1-y))`, and
-/// `E_m = exp(min(lambda/(1-x), mu/(1-y))*t)`.
+/// `[TMM*E_a, TMI, TIM*E_b, TDM, TMD*E_c, TDI/E_m, TII/E_i, TID/E_m, TDD/E_d]`
+/// where the two components that can decay use `E_a = exp(alpha_a*t)`,
+/// `E_c = exp(alpha_c*t)`, `E_b = exp(beta*t)`, while the growing moments use
+/// `E_i = exp(r_i*t)`, `E_d = exp(r_d*t)`, and
+/// `E_m = exp(min(r_i, r_d)*t)`. Note that the scaled state stores
+/// `TMM * E_a`, `TIM * E_b`, and `TMD * E_c` (so the inverse factors multiply
+/// the stored values).
 type H20State = SVector<f64, 9>;
 
 use crate::alignment::Mapping;
@@ -169,6 +172,7 @@ impl Display for H20Params {
 }
 
 /// The derived transitions of the H20 three-state pair HMM.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct H20Transitions {
     a: f64,
@@ -207,18 +211,32 @@ struct H20Scaling {
     r_i: f64,
     r_d: f64,
     r_min: f64,
+    alpha_a: f64,
+    beta: f64,
+    alpha_c: f64,
     inv_ei: f64,
     inv_ed: f64,
     inv_emin: f64,
+    inv_ea: f64,
+    inv_eb: f64,
+    inv_ec: f64,
     denom_i: f64,
     denom_d: f64,
 }
 
-/// Scaling factors for the exponentially growing H20 moments.
+/// Scaling factors for the exponentially growing and decaying H20 moments.
+///
+/// The decay exponents are chosen from the asymptotic regimes of the coupled
+/// ODE so that the rescaled components stay bounded even when their raw
+/// probabilities fall far below `f64` resolution.
 fn h20_scaling(lambda: f64, mu: f64, x: f64, y: f64, t: f64) -> H20Scaling {
     let r_i = lambda / (1.0 - x);
     let r_d = mu / (1.0 - y);
     let r_min = r_i.min(r_d);
+    let kappa = mu - (1.0 - y) * r_i;
+    let alpha_a = (lambda + mu).min(r_i + kappa.max(0.0));
+    let beta = kappa.max(0.0).min(lambda + mu);
+    let alpha_c = (r_i - r_d).min(lambda).max(0.0);
     let xi = r_i * t;
     let xd = r_d * t;
     let xm = r_min * t;
@@ -226,9 +244,15 @@ fn h20_scaling(lambda: f64, mu: f64, x: f64, y: f64, t: f64) -> H20Scaling {
         r_i,
         r_d,
         r_min,
+        alpha_a,
+        beta,
+        alpha_c,
         inv_ei: (-xi).exp(),
         inv_ed: (-xd).exp(),
         inv_emin: (-xm).exp(),
+        inv_ea: (-alpha_a * t).exp(),
+        inv_eb: (-beta * t).exp(),
+        inv_ec: (-alpha_c * t).exp(),
         denom_i: -(-xi).exp_m1(),
         denom_d: -(-xd).exp_m1(),
     }
@@ -250,14 +274,14 @@ fn normalized_weights(log_first: f64, log_second: f64) -> (f64, f64) {
 }
 
 /// Returns normalized weights `(h/(f+h), f/(f+h))` for row I.
-fn insertion_weights(tim: f64, tid_s: f64, r_min: f64, t: f64) -> (f64, f64) {
+fn insertion_weights(tim_scaled: f64, beta: f64, tid_s: f64, r_min: f64, t: f64) -> (f64, f64) {
     let log_tid = if tid_s > 0.0 {
         tid_s.ln() + r_min * t
     } else {
         f64::NEG_INFINITY
     };
-    let log_tim = if tim > 0.0 {
-        tim.ln()
+    let log_tim = if tim_scaled > 0.0 {
+        tim_scaled.ln() - beta * t
     } else {
         f64::NEG_INFINITY
     };
@@ -283,30 +307,75 @@ impl System<f64, H20State> for H20System {
     fn system(&self, t: f64, state: &H20State, dy: &mut H20State) {
         let lambda = self.lambda;
         let mu = self.mu;
+        let x = self.x;
         let y = self.y;
-        let (a, b, c, f, g, h, _, _, _) =
-            ratios_at_derivative_time(lambda, mu, self.x, y, t, state);
-        let sc = h20_scaling(lambda, mu, self.x, y, t);
+        let sc = h20_scaling(lambda, mu, x, y, t);
+        if t == 0.0 {
+            let a = state[0];
+            let b = state[1];
+            let c = state[4];
+            let f = 1.0 - x;
+            let g = x;
+            let h = 0.0;
+            let (alpha_w, beta_w) = (0.0, 1.0);
+            let (gamma, delta) = (1.0 - y, y);
+            let denom = 1.0 - g * y;
+            let hp_den = alpha_w * gamma + beta_w;
+            let d0 = -a * (lambda + mu) + b * f * mu * (1.0 - y) / denom;
+            let d1 = lambda * (a + c) - b * (f + h) * mu / denom;
+            let d2 = a * lambda - f * mu * (c * delta + b) / (hp_den * denom);
+            let d3 = mu * (c * g * delta + b * (1.0 - h * delta)) / (hp_den * denom);
+            let dtdm = a * mu - b * f * mu * (1.0 - y) / denom
+                + f * mu * (c * delta + b) / (hp_den * denom);
+            let dtmd = a * mu - lambda * c + b * mu * (f * y + h) / denom;
+            dy[0] = sc.alpha_a * a + d0;
+            dy[1] = d1;
+            dy[2] = sc.beta * state[2] + d2;
+            dy[3] = dtdm;
+            dy[4] = sc.alpha_c * c + dtmd;
+            dy[5] = d3 - sc.r_min * state[5];
+            dy[6] = sc.r_i - (d1 + d3) - sc.r_i * state[6];
+            dy[7] = (d1 + d3 - d2) - sc.r_min * state[7];
+            dy[8] = sc.r_d - (dtdm + d3) - sc.r_d * state[8];
+            return;
+        }
+        let (a, b, c, f, g, h, _, _, _) = ratios_at_derivative_time(lambda, mu, x, y, t, state);
         let tdi_s = state[5];
         let tii_s = state[6];
         let tid_s = state[7];
         let tdd_s = state[8];
-        let (alpha, beta) = insertion_weights(state[2], tid_s, sc.r_min, t);
+        let (alpha_w, beta_w) = insertion_weights(state[2], sc.beta, tid_s, sc.r_min, t);
         let (gamma, delta) = deletion_weights(state[3], tdi_s, sc.r_min, t);
         let denom = 1.0 - g * y;
-        let hp_den = alpha * gamma + beta;
-        let d0 = -a * (lambda + mu) + b * f * mu * (1.0 - y) / denom;
+        let hp_den = alpha_w * gamma + beta_w;
         let d1 = lambda * (a + c) - b * (f + h) * mu / denom;
         let d2 = a * lambda - f * mu * (c * delta + b) / (hp_den * denom);
         let d3 = mu * (c * g * delta + b * (1.0 - h * delta)) / (hp_den * denom);
         let dtdm =
             a * mu - b * f * mu * (1.0 - y) / denom + f * mu * (c * delta + b) / (hp_den * denom);
-        let dtmd = a * mu - lambda * c + b * mu * (f * y + h) / denom;
-        dy[0] = d0; // TMM
+
+        // Fold all positive scaling exponents into time-dependent factors that
+        // are guaranteed non-positive, so no scaled derivative ever constructs
+        // an exploding exponential directly.
+        let exp_a_f = ((sc.alpha_a - sc.beta - sc.r_i) * t).min(0.0).exp();
+        dy[0] = (sc.alpha_a - lambda - mu) * state[0]
+            + b * mu * (1.0 - y) / denom * state[2] * exp_a_f / sc.denom_i;
+
+        let exp_beta_a = ((sc.beta - sc.alpha_a) * t).min(0.0).exp();
+        let f_scaled_beta = state[2] * sc.inv_ei / sc.denom_i;
+        dy[2] = sc.beta * state[2] + lambda * state[0] * exp_beta_a
+            - f_scaled_beta * mu * (c * delta + b) / (hp_den * denom);
+
+        let exp_c_a = ((sc.alpha_c - sc.alpha_a) * t).min(0.0).exp();
+        let exp_c_f = ((sc.alpha_c - sc.beta - sc.r_i) * t).min(0.0).exp();
+        let exp_c_h = ((sc.alpha_c + sc.r_min - sc.r_i) * t).min(0.0).exp();
+        dy[4] = (sc.alpha_c - lambda) * state[4]
+            + mu * state[0] * exp_c_a
+            + b * mu * y / denom * state[2] * exp_c_f / sc.denom_i
+            + b * mu / denom * tid_s * exp_c_h / sc.denom_i;
+
         dy[1] = d1; // TMI
-        dy[2] = d2; // TIM
         dy[3] = dtdm; // TDM
-        dy[4] = dtmd; // TMD
         dy[5] = d3 * sc.inv_emin - sc.r_min * tdi_s; // TDI / E_m
         dy[6] = sc.r_i - (d1 + d3) * sc.inv_ei - sc.r_i * tii_s; // TII / E_i
         dy[7] = (d1 + d3 - d2) * sc.inv_emin - sc.r_min * tid_s; // TID / E_m
@@ -324,12 +393,20 @@ fn ratios_at_derivative_time(
     t: f64,
     state: &H20State,
 ) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64) {
-    let a = state[0];
+    let sc = h20_scaling(lambda, mu, x, y, t);
+    let a = if t > 0.0 {
+        state[0] * sc.inv_ea
+    } else {
+        state[0]
+    };
     let b = state[1];
-    let c = state[4];
+    let c = if t > 0.0 {
+        state[4] * sc.inv_ec
+    } else {
+        state[4]
+    };
     if t > 0.0 {
-        let sc = h20_scaling(lambda, mu, x, y, t);
-        let tim = state[2];
+        let tim = state[2] * sc.inv_eb;
         let tdm = state[3];
         let tdi_s = state[5];
         let tii_s = state[6];
@@ -361,6 +438,7 @@ fn ratios_at_derivative_time(
 }
 
 /// Derives the pair-HMM transition probabilities from the ODE state at `t`.
+#[cfg(test)]
 fn transitions_at(
     lambda: f64,
     mu: f64,
@@ -383,6 +461,7 @@ fn transitions_at(
     }
 }
 
+#[cfg(test)]
 fn log_prob(value: f64) -> f64 {
     if value > 0.0 {
         value.ln()
@@ -394,10 +473,88 @@ fn log_prob(value: f64) -> f64 {
     }
 }
 
-fn machine_from_transitions(tr: H20Transitions) -> EdgeMachine {
+fn ln_positive(value: f64) -> f64 {
+    if value > 0.0 {
+        value.ln()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    hi + (1.0 + (lo - hi).exp()).ln()
+}
+
+/// Computes all nine H20 log transition probabilities directly from the scaled
+/// state, avoiding underflow of exponentially small probabilities.
+fn log_transitions_at(lambda: f64, mu: f64, x: f64, y: f64, t: f64, state: &H20State) -> [f64; 9] {
+    let sc = h20_scaling(lambda, mu, x, y, t);
+    let ln_a = ln_positive(state[0]) - sc.alpha_a * t;
+    let ln_b = ln_positive(state[1]);
+    let ln_c = ln_positive(state[4]) - sc.alpha_c * t;
+    if t == 0.0 {
+        return [
+            ln_positive(state[0]),
+            ln_positive(state[1]),
+            ln_positive(state[4]),
+            ln_positive(1.0 - x),
+            ln_positive(x),
+            f64::NEG_INFINITY,
+            ln_positive(1.0 - y),
+            ln_positive(y),
+            f64::NEG_INFINITY,
+        ];
+    }
+    let (ln_f, ln_g, ln_h) = if sc.denom_i > 0.0 {
+        let ln_denom_i = sc.denom_i.ln();
+        (
+            ln_positive(state[2]) - (sc.beta + sc.r_i) * t - ln_denom_i,
+            ln_positive(state[6]) - ln_denom_i,
+            ln_positive(state[7]) + (sc.r_min - sc.r_i) * t - ln_denom_i,
+        )
+    } else {
+        (ln_positive(1.0 - x), ln_positive(x), f64::NEG_INFINITY)
+    };
+    let (ln_p, ln_q, ln_r) = if sc.denom_d > 0.0 {
+        let ln_denom_d = sc.denom_d.ln();
+        (
+            ln_positive(state[3]) - sc.r_d * t - ln_denom_d,
+            ln_positive(state[5]) + (sc.r_min - sc.r_d) * t - ln_denom_d,
+            ln_positive(state[8]) - ln_denom_d,
+        )
+    } else {
+        (ln_positive(1.0 - y), ln_positive(y), f64::NEG_INFINITY)
+    };
+    [ln_a, ln_b, ln_c, ln_f, ln_g, ln_h, ln_p, ln_q, ln_r]
+}
+
+fn machine_from_log_transitions(ln_trans: [f64; 9]) -> EdgeMachine {
     let class = vec![PairState::Match, PairState::Insert, PairState::Delete];
-    let ln_start = vec![log_prob(tr.a), log_prob(tr.b), log_prob(tr.c)];
-    let ln_trans = vec![
+    let ln_start = ln_trans[..3].to_vec();
+    let ln_end = vec![
+        log_add_exp(ln_trans[0], ln_trans[2]),
+        log_add_exp(ln_trans[3], ln_trans[5]),
+        log_add_exp(ln_trans[6], ln_trans[8]),
+    ];
+    EdgeMachine::new(
+        class,
+        ln_start,
+        ln_trans.to_vec(),
+        ln_end,
+        log_add_exp(ln_trans[0], ln_trans[2]),
+    )
+}
+
+#[cfg(test)]
+fn machine_from_transitions(tr: H20Transitions) -> EdgeMachine {
+    machine_from_log_transitions([
         log_prob(tr.a),
         log_prob(tr.b),
         log_prob(tr.c),
@@ -407,17 +564,7 @@ fn machine_from_transitions(tr: H20Transitions) -> EdgeMachine {
         log_prob(tr.p),
         log_prob(tr.q),
         log_prob(tr.r),
-    ];
-    // H20 supplementary finite-sequence heuristic: end weights 1-b from Match,
-    // 1-g from Insert, 1-q from Delete. Since the Match row sums to one, use
-    // a+c instead of 1-b to avoid cancellation when b is close to one.
-    let match_end = tr.a + tr.c;
-    let ln_end = vec![
-        log_prob(match_end),
-        log_prob(1.0 - tr.g),
-        log_prob(1.0 - tr.q),
-    ];
-    EdgeMachine::new(class, ln_start, ln_trans, ln_end, log_prob(match_end))
+    ])
 }
 
 fn integrate_h20(params: &H20Params, time: f64) -> ContinuousOutputModel<f64, H20State> {
@@ -524,7 +671,7 @@ impl PairMachine for H20Machine {
         );
         if time == 0.0 {
             let state = H20State::from([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            let tr = transitions_at(
+            let ln = log_transitions_at(
                 params.lambda(),
                 params.mu(),
                 params.x(),
@@ -532,7 +679,7 @@ impl PairMachine for H20Machine {
                 0.0,
                 &state,
             );
-            return machine_from_transitions(tr);
+            return machine_from_log_transitions(ln);
         }
 
         self.ensure_solution(time, params);
@@ -556,7 +703,7 @@ impl PairMachine for H20Machine {
                     .expect("dense output upper bound should be evaluable")
             }
         };
-        let tr = transitions_at(
+        let ln = log_transitions_at(
             params.lambda(),
             params.mu(),
             params.x(),
@@ -564,7 +711,7 @@ impl PairMachine for H20Machine {
             time,
             &state,
         );
-        machine_from_transitions(tr)
+        machine_from_log_transitions(ln)
     }
 
     fn prepare_max_time(&self, max_time: f64, params: &H20Params) {
@@ -688,14 +835,19 @@ mod private_tests {
 
     fn unscaled_base_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 4] {
         let sc = h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
-        [state[0], state[1], state[2], state[5] / sc.inv_emin]
+        [
+            state[0] * sc.inv_ea,
+            state[1],
+            state[2] * sc.inv_eb,
+            state[5] / sc.inv_emin,
+        ]
     }
 
     fn unscaled_extra_moments(params: &H20Params, time: f64, state: &H20State) -> [f64; 5] {
         let sc = h20_scaling(params.lambda(), params.mu(), params.x(), params.y(), time);
         [
             state[3],
-            state[4],
+            state[4] * sc.inv_ec,
             state[6] / sc.inv_ei,
             state[7] / sc.inv_emin,
             state[8] / sc.inv_ed,
@@ -1032,13 +1184,50 @@ mod private_tests {
         let machine = H20Machine::default().for_edge(time, &params);
         assert!(machine.ln_start_to_end().is_finite());
         for src in 0..3 {
-            let mut has_finite_transition = false;
+            assert!(machine.ln_start(src).is_finite());
+            assert!(machine.ln_end(src).is_finite());
             for dest in 0..3 {
-                let value = machine.ln_trans(src, dest);
-                assert!(!value.is_nan());
-                has_finite_transition |= value.is_finite();
+                assert!(
+                    machine.ln_trans(src, dest).is_finite(),
+                    "src={src} dest={dest}: {}",
+                    machine.ln_trans(src, dest)
+                );
             }
-            assert!(has_finite_transition);
+        }
+    }
+
+    #[test]
+    fn high_precision_scaling_golden() {
+        let csv = include_str!("../../data/transducer/h20/scaling_golden.csv");
+        for (row_idx, line) in csv
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .enumerate()
+        {
+            let values: Vec<f64> = line
+                .split(',')
+                .map(|v| v.parse().expect("valid high-precision golden value"))
+                .collect();
+            assert_eq!(values.len(), 14, "unexpected scaling golden row width");
+            let (lambda, mu, x, y, time) = (values[0], values[1], values[2], values[3], values[4]);
+            let expected = &values[5..14];
+            let params = H20Params::from_slice(&[lambda, mu, x, y]);
+            let machine = H20Machine::default().for_edge(time, &params);
+            for (idx, &ln) in expected.iter().enumerate() {
+                let src = idx / 3;
+                let dst = idx % 3;
+                let actual = machine.ln_trans(src, dst);
+                assert!(
+                    actual.is_finite(),
+                    "row {row_idx} transition ({src},{dst}) was not finite: {actual}"
+                );
+                assert!(
+                    (actual - ln).abs() < 1e-5,
+                    "row {row_idx} transition ({src},{dst}): actual {actual}, expected {ln}"
+                );
+            }
+            assert!(machine.ln_start_to_end().is_finite());
         }
     }
 
