@@ -38,7 +38,7 @@ reports `MaxNumStepReached` or step-size underflow.
 The integrated state is
 
 ```text
-[TMM, TMI, TIM, TDM, TMD, TDI/E_m, TII/E_i, TID/E_m, TDD/E_d]
+[TMM*E_a, TMI, TIM*E_b, TDM, TMD*E_c, TDI/E_m, TII/E_i, TID/E_m, TDD/E_d]
 ```
 
 with
@@ -47,10 +47,13 @@ with
 r_i   = lambda / (1 - x)
 r_d   = mu / (1 - y)
 r_min = min(r_i, r_d)
+kappa = mu - (1 - y) * r_i
 E_i   = exp(r_i * t)
 E_d   = exp(r_d * t)
 E_m   = exp(r_min * t)
 ```
+
+The growing moments are handled as before:
 
 `TII` grows on the insertion scale and is divided by `E_i`; `TDD` grows on the
 deletion scale and is divided by `E_d`. Both `TDI` and `TID` are divided by the
@@ -58,6 +61,42 @@ smaller growth factor `E_m`. The previous choice (`TDI/E_d` and `TID/E_i`)
 failed in the two asymmetric limits because one denominator used the larger
 exponential rate, driving the corresponding scaled moment down to `~1e-312`.
 Using `E_m` keeps both components near order 1.
+
+The decaying components are also rescaled using regime-dependent exponents:
+
+```text
+E_a    = exp(alpha_a * t)
+E_b    = exp(beta * t)
+E_c    = exp(alpha_c * t)
+
+alpha_a = min(lambda + mu, r_i + max(kappa, 0))
+beta    = min(max(kappa, 0), lambda + mu)
+alpha_c = max(0, min(lambda, r_i - r_d))
+```
+
+- `TMM` is always scaled by `E_a`, since it decays exponentially in every
+  parameter regime.
+- `TMD` is scaled by `E_c` only when `r_i > r_d`; in the deletion-dominated
+  regime (`r_i < r_d`) it tends to a positive constant, so `alpha_c = 0`.
+- `TIM` is scaled by `E_b` only when `kappa > 0` (deletion-dominated regime);
+  otherwise `beta = 0`.
+- `TDM` and `TMI` are not scaled; they tend to positive constants.
+
+All positive scaling exponents are folded into non-positive time factors in
+the RHS, so the scaled derivatives never construct an exploding exponential.
+
+Transition log-probabilities are reconstructed directly in log space from the
+scaled state, e.g.
+
+```text
+ln(TMM) = ln(TMM*E_a) - alpha_a*t
+ln(f)   = ln(TIM*E_b) - (beta + r_i)*t - ln(D_i)
+ln(h)   = ln(TID/E_m) + (r_min - r_i)*t - ln(D_i)
+```
+
+and end weights use the positive sums `ln(a+c)`, `ln(f+h)`, `ln(p+r)`. This
+keeps finite log-probabilities even when the raw probabilities are far below
+`f64` subnormal range.
 
 ## Stable reconstruction of the H20 ratios
 
