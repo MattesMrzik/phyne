@@ -39,6 +39,7 @@ pub use prior::NodePrior;
 
 mod reestimate;
 pub use reestimate::{ReestimateResult, Reestimator, SetReestimateResult};
+pub(crate) use reestimate::{MAX_SET_NODES, MAX_SET_STATE_BITS};
 
 /// Compatibility re-export of the TKF transducers, which now live next to the
 /// rest of the TKF models in [`crate::tkf_model::transducer`].

@@ -170,12 +170,20 @@ the local Dollo rule; disconnected sets use the global insertion count. The
 encoded DP state is a `u64`, so very long paths hit the `2·E + contexts ≤ 63`
 guard (about 15 nodes on a caterpillar with `E ≈ 2k`).
 
-## After an NNI
+## After an NNI or rooted rSPR
 
-`TransducerIndelCost::update_tree` detects the single-dirty-node NNI (same test
-as the TKF92 cost), swaps in the tree, invalidates the edge scores of the dirty
-node and of its old *and* new children, and re-estimates `{parent(dirty), dirty}`
-with the joint DP. Other topology changes (SPR) remain unsupported.
+`TransducerIndelCost::update_tree` derives the affected nodes by comparing the
+old and new tree topology (changed child sets). For a rooted NNI or a single
+rooted rSPR the changed internal nodes lie on one path; the cost re-estimates
+that whole path in the new tree. For an NNI this is `{parent(dirty), dirty}`;
+for an rSPR it is the path from `prune_par` to `prune_grandparent` in the new
+tree (via `regraft_parent`), including all intermediate internal nodes.
+
+Before mutating the tree, `update_tree` checks the joint-DP limits
+(`MAX_SET_NODES = 16` and `MAX_SET_STATE_BITS = 63`) and returns an error via
+`bail!` if the path is too long. Changed branch-length machines and edges
+affected by the rewiring are invalidated from the old/new tree diff, and the
+re-estimator invalidates all edges incident to the re-estimated path.
 
 ## Validation
 

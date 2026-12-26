@@ -214,7 +214,7 @@ pub(crate) fn calc_spr_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
 ) -> Result<MoveCostInfo> {
     let mut new_tree = rooted_spr(cost_fn.tree(), &prune_location, &regraft)?;
 
-    cost_fn.update_tree(new_tree.clone());
+    cost_fn.update_tree(new_tree.clone())?;
 
     let mut move_cost = cost_fn.cost();
     // Branch length optimisation is skipped if the model does not support branch lengths
@@ -231,7 +231,7 @@ pub(crate) fn calc_spr_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
     Ok(MoveCostInfo::new(move_cost, new_tree))
 }
 
-fn rooted_spr(tree: &Tree, prune_idx: &NodeIdx, regraft_idx: &NodeIdx) -> Result<Tree> {
+pub(crate) fn rooted_spr(tree: &Tree, prune_idx: &NodeIdx, regraft_idx: &NodeIdx) -> Result<Tree> {
     // Pruned node must have a parent, it is the one being reattached
     if prune_idx == &tree.root {
         bail!(TreeMove, "cannot prune the root node");

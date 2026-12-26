@@ -36,13 +36,19 @@ impl<A: Alignment> Compatible<NniOptimiser> for BasicParsimonyCost<A> {}
 impl<C: Compatible<SprOptimiser>> Compatible<RsprOptimiser> for C {}
 impl<T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFIndelCost<T, AA> {}
 impl<Q: QMatrix, T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFCost<Q, T, AA> {}
-// The transducer cost supports only single rooted NNI topology updates (see
-// `TransducerIndelCost::update_tree`), so no `SprOptimiser` compatibility is provided.
+// The transducer costs support single rooted NNI topology updates; the
+// transducer indel cost additionally supports single rooted rSPR updates whose
+// re-estimation path fits the joint DP limits (see
+// `TransducerIndelCost::update_tree`).
 impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
     for TransducerCost<Q, T, AA>
 {
 }
 impl<T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
+    for TransducerIndelCost<T, AA>
+{
+}
+impl<T: Transducer, AA: AncestralAlignment> Compatible<RsprOptimiser>
     for TransducerIndelCost<T, AA>
 {
 }
@@ -188,7 +194,7 @@ where
                 curr_cost = o.final_cost;
                 let mut tree = o.cost.tree().clone();
                 tree.dirty();
-                self.c.update_tree(tree);
+                self.c.update_tree(tree)?;
             }
         }
 
@@ -231,7 +237,7 @@ where
                     // For tkf we would have to call the dp re-estimate again here again, even
                     // though it is already computed once during the best_move_at_location call.
                     // See issue #141 https://github.com/acg-team/phyne/issues/141
-                    cost_fn.update_tree(best_tree);
+                    cost_fn.update_tree(best_tree)?;
                     info!("    {move_opti} move applied, new cost {best_cost}");
                     Ok(best_cost)
                 } else {

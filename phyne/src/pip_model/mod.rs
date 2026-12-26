@@ -313,13 +313,14 @@ impl<Q: QMatrix, A: Alignment> TreeSearchCost for PIPCost<Q, A> {
         self.logl()
     }
 
-    fn update_tree(&mut self, tree: Tree) {
+    fn update_tree(&mut self, tree: Tree) -> Result<()> {
         self.info.tree = tree;
         for idx in self.info.tree.dirty.ones() {
             self.tmp.borrow_mut().valid[idx] = false;
             self.tmp.borrow_mut().models_valid[idx] = false;
         }
         self.info.tree.clean();
+        Ok(())
     }
 
     fn tree(&self) -> &Tree {

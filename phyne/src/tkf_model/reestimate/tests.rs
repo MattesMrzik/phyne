@@ -83,7 +83,7 @@ fn tkf_nni_with_unchanged_mappings_does_not_return_stale_logl() {
 
     // This panicked before the bug was fixed, because the returned DP re-estimation
     // logl did not match the clean cost in the assert after re-estimation.
-    cost.update_tree(new_tree);
+    cost.update_tree(new_tree).unwrap();
 
     // The mappings should not have changed, i.e. we exercise the stale-logl branch.
     let i3_idx = cost.phylo.tree.by_id("I3").idx;

@@ -902,7 +902,7 @@ fn dirty_tree_costs_match_template<Q: QMatrix + QMatrixMaker + Default>(model: P
     // The likelihood should be the same if we make the tree dirty without changing it
     let mut tree = c.info.tree.clone();
     tree.dirty();
-    c.update_tree(tree);
+    c.update_tree(tree).unwrap();
     assert_eq!(logl, TreeSearchCost::cost(&c));
 
     // The likelihood should be the same if we rebuild from scratch
@@ -941,7 +941,7 @@ fn dirty_branch_costs_match_template<Q: QMatrix + Default>() {
 
     mutated_tree.set_blen(&info.tree.by_id("F").idx, 4.0);
     mutated_tree.set_blen(&info.tree.by_id("B").idx, 0.75);
-    c.update_tree(mutated_tree);
+    c.update_tree(mutated_tree).unwrap();
 
     let logl2 = TreeSearchCost::cost(&c);
     assert_eq!(logl2, TreeSearchCost::cost(&c));

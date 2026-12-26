@@ -45,7 +45,9 @@ const N_PAIR_STATES: usize = 3;
 /// Number of machine states: the three `PairState` classes and [`NOT_STARTED`].
 const N_MACHINE_STATES: u64 = 4;
 /// Upper bound on the number of jointly re-estimated nodes.
-const MAX_SET_NODES: usize = 16;
+pub(crate) const MAX_SET_NODES: usize = 16;
+/// Upper bound on the encoded Viterbi state size (bits).
+pub(crate) const MAX_SET_STATE_BITS: usize = 63;
 /// Upper bound on the size of the Dollo neighbourhood `S ∪ N(S)` (bitmask).
 const MAX_LOCAL_NODES: usize = 64;
 
@@ -586,11 +588,11 @@ impl NodeSetContext {
                 .iter()
                 .map(|prior| prior.root_bits + prior.parent_bits)
                 .sum::<usize>();
-        if state_bits > 63 {
+        if state_bits > MAX_SET_STATE_BITS {
             bail!(
                 AncestralAlignment,
                 "the re-estimation state space of {nodes:?} needs {state_bits} bits, more than \
-                 the supported 63"
+                 the supported {MAX_SET_STATE_BITS}"
             );
         }
         let has_dynamic_contexts = priors

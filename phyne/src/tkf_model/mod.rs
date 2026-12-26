@@ -98,9 +98,10 @@ impl<Q: QMatrix, T: TKFModel, AA: AncestralAlignment> TreeSearchCost for TKFCost
         TreeSearchCost::cost(&self.subst_cost) + TreeSearchCost::cost(&self.indel_cost)
     }
 
-    fn update_tree(&mut self, tree: Tree) {
-        self.indel_cost.update_tree(tree.clone());
-        self.subst_cost.update_tree(tree.clone());
+    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+        self.indel_cost.update_tree(tree.clone())?;
+        self.subst_cost.update_tree(tree)?;
+        Ok(())
     }
 
     fn tree(&self) -> &Tree {

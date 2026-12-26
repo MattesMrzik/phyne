@@ -74,7 +74,7 @@ fn calc_nni_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
     mut cost_fn: C,
 ) -> Result<MoveCostInfo> {
     let mut new_tree = rooted_nni(cost_fn.tree(), node_idx, child_idx)?;
-    cost_fn.update_tree(new_tree.clone());
+    cost_fn.update_tree(new_tree.clone())?;
     let mut move_cost = cost_fn.cost();
     if cost_fn.blen_optimisation() && move_cost <= base_cost {
         let blen_opt = optimise_branch(&cost_fn, node_idx)?;

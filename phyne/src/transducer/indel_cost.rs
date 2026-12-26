@@ -24,12 +24,12 @@ use crate::likelihood::{ModelSearchCost, ParamRange, TreeSearchCost};
 use crate::phylo_info::PhyloInfo;
 use crate::transducer::{
     ln_path_score, Accum, EdgeMachine, PairState, ReestimateResult, Reestimator,
-    SetReestimateResult, Transducer, TransducerParams,
+    SetReestimateResult, Transducer, TransducerParams, MAX_SET_NODES, MAX_SET_STATE_BITS,
 };
 use crate::tree::NodeIdx;
 use crate::tree::NodeIdx::{Internal, Leaf};
 use crate::tree::Tree;
-use crate::Result;
+use crate::{bail, Result};
 
 lazy_static! {
     static ref DUMMY_FREQS: DVector<f64> = DVector::<f64>::zeros(0);
@@ -309,85 +309,204 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
         self.logl()
     }
 
-    fn update_tree(&mut self, tree: Tree) {
-        let dirty: Vec<usize> = tree.dirty.ones().collect();
-        let topology_changed = self
-            .phylo
-            .tree
-            .postorder()
-            .iter()
-            .any(|node| self.phylo.tree.parent(node) != tree.parent(node));
-        // The only supported topology change is a single rooted NNI, which marks
-        // exactly the node whose children changed as dirty.
-        let is_nni = topology_changed && dirty.len() == 1 && {
-            let index = dirty[0];
-            let mut old_children = self.phylo.tree.nodes[index].children.clone();
-            let mut new_children = tree.nodes[index].children.clone();
-            old_children.sort_unstable();
-            new_children.sort_unstable();
-            old_children != new_children
-        };
-        if topology_changed && !is_nni {
-            unimplemented!(
-                "TransducerIndelCost only supports topology updates that are a single \
-                 rooted NNI"
+    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+        if self.phylo.tree.len() != tree.len() || self.phylo.tree.root != tree.root {
+            bail!(
+                TreeMove,
+                "tree update changed the node set or root; only topology moves preserving \
+                 both are supported"
             );
         }
 
-        if topology_changed {
-            // An NNI swaps one child of the dirty node with one of its siblings:
-            // the two moved subtrees keep their mappings but change parents, so
-            // their edge scores (and the dirty node's) must be recomputed. Only
-            // the dirty node and its old and new children can be affected.
-            //
-            // The dirty node can also carry a branch-length change, since the NNI
-            // optimiser optimises its branch before returning the move. Its cached
-            // edge machine therefore has to be rebuilt for the new length too.
-            let mut info = self.info.borrow_mut();
-            for &index in &dirty {
-                info.ln_edge_valid.set(index, false);
-                info.machines_valid.set(index, false);
-                let node = self.phylo.tree.nodes[index].idx;
-                for child in self
-                    .phylo
-                    .tree
-                    .children(&node)
-                    .iter()
-                    .chain(tree.children(&node))
-                {
-                    info.ln_edge_valid.set(usize::from(*child), false);
-                }
-            }
-            drop(info);
-            self.phylo.tree = tree;
-            self.phylo.tree.clean();
+        let old_tree = &self.phylo.tree;
+        let topology_changed = old_tree.iter().any(|node| {
+            node.parent != tree.node(&node.idx).parent
+                || sorted_children(old_tree, &node.idx) != sorted_children(&tree, &node.idx)
+        });
 
-            let node = self.phylo.tree.nodes[dirty[0]].idx;
-            match self.phylo.tree.parent(&node) {
-                Some(parent) => {
-                    self.reestimate_pair(&parent, &node)
-                        .expect("joint re-estimation after an NNI should succeed");
-                }
-                None => {
-                    self.reestimate_node(&node)
-                        .expect("re-estimation of the root after an NNI should succeed");
-                }
+        let reestimation_path = if topology_changed {
+            let path = topology_update_path(old_tree, &tree)?;
+            if path.len() > MAX_SET_NODES {
+                bail!(
+                    AncestralAlignment,
+                    "tree update requires re-estimating {} nodes on the \
+                     prune_par-prune_grandparent path, but joint re-estimation supports \
+                     at most {MAX_SET_NODES} nodes",
+                    path.len()
+                );
             }
+            let state_bits = reestimation_state_bits(&tree, &self.model, &path);
+            if state_bits > MAX_SET_STATE_BITS {
+                bail!(
+                    AncestralAlignment,
+                    "tree update requires a re-estimation state space of {state_bits} bits \
+                     on the prune_par-prune_grandparent path, but at most \
+                     {MAX_SET_STATE_BITS} bits are supported"
+                );
+            }
+            Some(path)
         } else {
+            None
+        };
+
+        {
             let mut info = self.info.borrow_mut();
-            for idx in dirty {
-                info.ln_edge_valid.set(idx, false);
-                info.machines_valid.set(idx, false);
+            for node in old_tree.iter() {
+                let new_node = tree.node(&node.idx);
+                let idx = usize::from(node.idx);
+                let children_changed =
+                    sorted_children(old_tree, &node.idx) != sorted_children(&tree, &node.idx);
+                if node.blen != new_node.blen {
+                    info.machines_valid.set(idx, false);
+                }
+                if node.parent != new_node.parent || node.blen != new_node.blen || children_changed
+                {
+                    info.ln_edge_valid.set(idx, false);
+                }
+                if children_changed {
+                    for child in old_tree
+                        .children(&node.idx)
+                        .iter()
+                        .chain(tree.children(&node.idx))
+                    {
+                        info.ln_edge_valid.set(usize::from(*child), false);
+                    }
+                }
             }
-            drop(info);
-            self.phylo.tree = tree;
-            self.phylo.tree.clean();
         }
+
+        self.phylo.tree = tree;
+        self.phylo.tree.clean();
+
+        if let Some(path) = reestimation_path {
+            self.reestimate_nodes(&path)?;
+        }
+        Ok(())
     }
 
     fn tree(&self) -> &Tree {
         &self.phylo.tree
     }
+}
+
+/// Returns the node's children in a fixed order, so child sets can be compared
+/// independently of their storage order.
+fn sorted_children(tree: &Tree, node: &NodeIdx) -> Vec<NodeIdx> {
+    let mut children = tree.children(node).clone();
+    children.sort_unstable();
+    children
+}
+
+/// Returns the undirected path from `start` to `end` in `tree`, including both
+/// endpoints.
+fn tree_path(tree: &Tree, start: NodeIdx, end: NodeIdx) -> Vec<NodeIdx> {
+    let mut start_chain = Vec::new();
+    let mut current = Some(start);
+    while let Some(node) = current {
+        start_chain.push(node);
+        if node == tree.root {
+            break;
+        }
+        current = tree.parent(&node);
+    }
+
+    let mut end_chain = Vec::new();
+    current = Some(end);
+    while let Some(node) = current {
+        if let Some(position) = start_chain.iter().position(|candidate| *candidate == node) {
+            let mut path = start_chain[..=position].to_vec();
+            path.extend(end_chain.iter().rev().copied());
+            return path;
+        }
+        end_chain.push(node);
+        if node == tree.root {
+            break;
+        }
+        current = tree.parent(&node);
+    }
+    unreachable!("start and end belong to the same tree")
+}
+
+/// Validates a topology update and returns the internal nodes that must be
+/// re-estimated.
+///
+/// Only a single rooted NNI or rooted rSPR is supported. Their changed child
+/// sets are internal nodes lying on one path: for an rSPR this is the path
+/// from `prune_par` to `prune_grandparent` in the new tree (including any
+/// intermediate nodes), and for an NNI it is the affected parent-child pair.
+fn topology_update_path(old_tree: &Tree, new_tree: &Tree) -> Result<Vec<NodeIdx>> {
+    let changed: Vec<NodeIdx> = old_tree
+        .iter()
+        .filter(|node| sorted_children(old_tree, &node.idx) != sorted_children(new_tree, &node.idx))
+        .map(|node| node.idx)
+        .collect();
+
+    if changed.is_empty() {
+        bail!(
+            TreeMove,
+            "tree update changed topology without changing any node's children"
+        );
+    }
+    if changed.len() > 3 {
+        bail!(
+            TreeMove,
+            "unsupported topology update: child sets changed at {} nodes",
+            changed.len()
+        );
+    }
+
+    let mut path = Vec::new();
+    for (index, start) in changed.iter().enumerate() {
+        for end in changed.iter().skip(index + 1) {
+            let candidate = tree_path(new_tree, *start, *end);
+            if candidate.len() > path.len() {
+                path = candidate;
+            }
+        }
+    }
+    if path.is_empty() {
+        path.push(changed[0]);
+    }
+    if changed.iter().any(|node| !path.contains(node)) {
+        bail!(
+            TreeMove,
+            "unsupported topology update: affected internal nodes do not lie on a \
+             single path"
+        );
+    }
+    if path
+        .iter()
+        .any(|node| !matches!(node, crate::tree::NodeIdx::Internal(_)))
+    {
+        bail!(
+            TreeMove,
+            "unsupported topology update: re-estimation path contains a leaf"
+        );
+    }
+    Ok(path)
+}
+
+/// Number of bits the re-estimation Viterbi state needs for `nodes` on `tree`.
+fn reestimation_state_bits<T: Transducer>(tree: &Tree, model: &T, nodes: &[NodeIdx]) -> usize {
+    let mut edge_children: Vec<NodeIdx> = Vec::new();
+    for node in nodes {
+        if node != &tree.root && !edge_children.contains(node) {
+            edge_children.push(*node);
+        }
+        for child in tree.children(node) {
+            if !edge_children.contains(child) {
+                edge_children.push(*child);
+            }
+        }
+    }
+    let mut bits = 2 * edge_children.len();
+    for node in nodes {
+        if node == &tree.root {
+            bits += model.root_context_bits();
+        }
+        bits += model.parent_context_bits();
+    }
+    bits
 }
 
 /// Builder for [`TransducerIndelCost`].
@@ -443,6 +562,47 @@ mod private_tests {
             record!("C", b"AA--"),
             record!("D", b"-A-A"),
         ]);
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
+    }
+
+    /// Dollo-valid alignment on a tree with enough depth for an rSPR move
+    /// whose `prune_par`-to-`prune_grandparent` re-estimation path has four
+    /// internal nodes.
+    fn spr_test_phylo() -> PhyloInfo<MASA> {
+        let tree = tree!("(((A:1.0,B:1.0)I1:1.0,C:1.0)I2:1.0,(D:1.0,E:1.0)I3:1.0)R;");
+        let seqs = Sequences::new_unchecked(vec![
+            record!("R", b"A--AA"),
+            record!("I2", b"A---A"),
+            record!("I3", b"A-AA-"),
+            record!("I1", b"AA--A"),
+            record!("A", b"AA--A"),
+            record!("B", b"AA--A"),
+            record!("C", b"A----"),
+            record!("D", b"A-AA-"),
+            record!("E", b"A-AA-"),
+        ]);
+        MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
+    }
+
+    /// Caterpillar with `n_internal` internal nodes and a single all-present
+    /// column, used to test the re-estimation path length guard.
+    fn long_caterpillar_phylo(n_internal: usize) -> PhyloInfo<MASA> {
+        let mut newick = "(L0:1.0,L1:1.0)I1".to_string();
+        for index in 2..=n_internal {
+            newick = format!("({newick}:1.0,L{index}:1.0)I{index}");
+        }
+        newick = format!("({newick}:1.0,L{}:1.0)R;", n_internal + 1);
+        let tree = crate::tree::tree_parser::from_newick(&newick)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut ids: Vec<String> = (0..=n_internal + 1)
+            .map(|index| format!("L{index}"))
+            .collect();
+        ids.extend((1..=n_internal).map(|index| format!("I{index}")));
+        ids.push("R".to_string());
+        let seqs =
+            Sequences::new_unchecked(ids.iter().map(|id| record!(id.as_str(), b"A")).collect());
         MASA::from_aligned_with_ancestral(seqs, tree).unwrap()
     }
 
@@ -541,7 +701,7 @@ mod private_tests {
         let i1 = cost.phylo().tree.by_id("I1").idx;
         let a = cost.phylo().tree.by_id("A").idx;
         let new_tree = rooted_nni(&cost.phylo().tree, &i1, &a).unwrap();
-        cost.update_tree(new_tree);
+        cost.update_tree(new_tree).unwrap();
 
         let after = cost.logl();
         assert!(
@@ -572,7 +732,7 @@ mod private_tests {
         let a = cost.phylo().tree.by_id("A").idx;
         let mut new_tree = rooted_nni(&cost.phylo().tree, &i1, &a).unwrap();
         new_tree.set_blen(&i1, 2.5);
-        cost.update_tree(new_tree);
+        cost.update_tree(new_tree).unwrap();
 
         // The cached machine for the dirty edge must have been rebuilt for the
         // new branch length, so the cached cost equals a from-scratch cost.
@@ -594,7 +754,7 @@ mod private_tests {
         let i1 = cost.phylo().tree.by_id("I1").idx;
         let mut tree = cost.phylo().tree.clone();
         tree.set_blen(&i1, 2.5);
-        cost.update_tree(tree);
+        cost.update_tree(tree).unwrap();
 
         // The dirty node's machine was invalidated and is rebuilt on demand.
         assert!(!cost.info.borrow().machines_valid.contains(usize::from(i1)));
@@ -603,10 +763,116 @@ mod private_tests {
     }
 
     #[test]
-    fn param_update_invalidates_all_edge_machines() {
+    fn rspr_update_reestimates_prune_par_to_prune_grandparent_path() {
         use approx::assert_relative_eq;
 
-        use crate::transducer::TransducerParams;
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::rooted_spr;
+
+        for regraft_id in ["D", "I3"] {
+            let phylo = spr_test_phylo();
+            phylo.check_dollos_constraint().unwrap();
+            let model = MyTKFTransducer::default();
+            let mut cost = TransducerIndelCostBuilder::new(model.clone(), phylo).build();
+            let _ = cost.logl();
+
+            let prune = cost.phylo().tree.by_id("A").idx;
+            let regraft = cost.phylo().tree.by_id(regraft_id).idx;
+            let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+            cost.update_tree(new_tree).unwrap();
+
+            // Re-estimating the path from prune_par to prune_grandparent must
+            // leave a Dollo-valid ancestral alignment.
+            cost.phylo().check_dollos_constraint().unwrap();
+            let after = cost.logl();
+            assert!(after.is_finite(), "rSPR logl is not finite: {after}");
+            let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
+            assert_relative_eq!(after, fresh.logl(), epsilon = 1e-10);
+        }
+    }
+
+    #[test]
+    fn rspr_update_with_branch_length_change_rebuilds_the_edge_machine() {
+        use approx::assert_relative_eq;
+
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::rooted_spr;
+
+        let phylo = spr_test_phylo();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model.clone(), phylo).build();
+        let _ = cost.logl();
+
+        let prune = cost.phylo().tree.by_id("A").idx;
+        let regraft = cost.phylo().tree.by_id("D").idx;
+        let mut new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+        // The rSPR optimiser may optimise the regraft branch before returning
+        // the move.
+        new_tree.set_blen(&regraft, 2.5);
+        cost.update_tree(new_tree).unwrap();
+
+        let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
+        assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn rspr_path_too_long_bails_before_reestimation() {
+        use crate::optimisers::rooted_spr;
+
+        // Moving L0 to the far end of the caterpillar makes the new path from
+        // prune_par I1 to prune_grandparent I2 traverse the whole internal
+        // tree: 17 nodes for 16 internals, or 16 nodes but 64 state bits for 15.
+        for (n_internal, expected) in [
+            (16, "supports at most 16 nodes"),
+            (15, "at most 63 bits are supported"),
+        ] {
+            let phylo = long_caterpillar_phylo(n_internal);
+            phylo.check_dollos_constraint().unwrap();
+            let model = MyTKFTransducer::default();
+            let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
+            let old_tree = cost.phylo().tree.clone();
+
+            let prune = cost.phylo().tree.by_id("L0").idx;
+            let regraft_id = format!("L{}", n_internal + 1);
+            let regraft = cost.phylo().tree.by_id(&regraft_id).idx;
+            let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+            let err = cost.update_tree(new_tree).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected error: {err}"
+            );
+            assert_eq!(cost.phylo().tree, old_tree);
+        }
+    }
+
+    #[test]
+    fn rspr_optimiser_is_compatible_with_transducer_indel_cost() {
+        use approx::assert_relative_eq;
+
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::{Compatible, MoveOptimiser, RsprOptimiser};
+
+        fn assert_compatible<C: Compatible<RsprOptimiser>>() {}
+        assert_compatible::<TransducerIndelCost<MyTKFTransducer, MASA>>();
+
+        let phylo = spr_test_phylo();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
+        let base_cost = cost.logl();
+        let prune = cost.phylo().tree.by_id("A").idx;
+
+        let info = RsprOptimiser::new(2)
+            .best_move_at_location(base_cost, &cost, &prune)
+            .unwrap();
+        assert!(info.cost.is_finite());
+
+        cost.update_tree(info.tree).unwrap();
+        assert_relative_eq!(cost.logl(), info.cost, epsilon = 1e-8);
+    }
+
+    #[test]
+    fn param_update_invalidates_all_edge_machines() {
+        use approx::assert_relative_eq;
 
         let mut cost = test_cost();
         let _ = cost.logl();

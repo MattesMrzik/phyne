@@ -95,12 +95,13 @@ impl<A: Alignment> TreeSearchCost for BasicParsimonyCost<A> {
         -self.score()
     }
 
-    fn update_tree(&mut self, tree: Tree) {
+    fn update_tree(&mut self, tree: Tree) -> Result<()> {
         self.info.tree = tree;
         for idx in self.info.tree.dirty.ones() {
             self.tmp.borrow_mut().node_info_valid[idx] = false;
         }
         self.info.tree.clean();
+        Ok(())
     }
 
     fn tree(&self) -> &Tree {
