@@ -462,8 +462,8 @@ impl<T: TKFModel, AA: AncestralAlignment> TKFIndelCost<T, AA> {
         debug_assert!(relative_eq!(
             dp_logl,
             self.logl(),
-            epsilon = 1e-6,
-            max_relative = 1e-9
+            epsilon = 1e-8,
+            max_relative = 1e-12
         ));
     }
 

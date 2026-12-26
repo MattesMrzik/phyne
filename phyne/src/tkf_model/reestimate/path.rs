@@ -525,8 +525,8 @@ where
             debug_assert!(relative_eq!(
                 new_logl,
                 backtrack.logl,
-                epsilon = 1e-6,
-                max_relative = 1e-9
+                epsilon = 1e-8,
+                max_relative = 1e-12
             ));
             self.logl_before_reestimation = new_logl;
             new_logl
