@@ -47,7 +47,7 @@ const N_MACHINE_STATES: u64 = 4;
 /// Upper bound on the number of jointly re-estimated nodes.
 pub(crate) const MAX_SET_NODES: usize = 16;
 /// Upper bound on the encoded Viterbi state size (bits).
-pub(crate) const MAX_SET_STATE_BITS: usize = 63;
+pub(crate) const MAX_SET_STATE_BITS: usize = 127;
 /// Upper bound on the size of the Dollo neighbourhood `S ∪ N(S)` (bitmask).
 const MAX_LOCAL_NODES: usize = 64;
 
@@ -581,7 +581,7 @@ impl NodeSetContext {
             });
         }
 
-        // The encoded DP state is a `u64`: two bits per incident edge plus the
+        // The encoded DP state is a `u128`: two bits per incident edge plus the
         // prior context bits of every re-estimated node must fit.
         let state_bits = 2 * n_edges
             + priors
@@ -670,37 +670,37 @@ impl NodeSetContext {
 }
 
 /// Encodes the carry vector and the per-node prior contexts into a DP state.
-fn encode_state(carry: &[u8], contexts: &[(u16, u16)], priors: &[NodePriorState]) -> u64 {
-    let mut state = 0u64;
+fn encode_state(carry: &[u8], contexts: &[(u16, u16)], priors: &[NodePriorState]) -> u128 {
+    let mut state = 0u128;
     for &machine_state in carry {
-        state = (state << 2) | machine_state as u64;
+        state = (state << 2) | machine_state as u128;
     }
     for (index, prior) in priors.iter().enumerate() {
         let (root_context, parent_context) = contexts[index];
-        state = (state << prior.root_bits) | root_context as u64;
-        state = (state << prior.parent_bits) | parent_context as u64;
+        state = (state << prior.root_bits) | root_context as u128;
+        state = (state << prior.parent_bits) | parent_context as u128;
     }
     state
 }
 
 /// Inverse of [`encode_state`], filling reusable buffers.
 fn decode_state(
-    mut state: u64,
+    mut state: u128,
     carry: &mut [u8],
     contexts: &mut [(u16, u16)],
     priors: &[NodePriorState],
 ) {
     for index in (0..priors.len()).rev() {
         let prior = &priors[index];
-        let parent_mask = (1u64 << prior.parent_bits) - 1;
+        let parent_mask = (1u128 << prior.parent_bits) - 1;
         contexts[index].1 = (state & parent_mask) as u16;
         state >>= prior.parent_bits;
-        let root_mask = (1u64 << prior.root_bits) - 1;
+        let root_mask = (1u128 << prior.root_bits) - 1;
         contexts[index].0 = (state & root_mask) as u16;
         state >>= prior.root_bits;
     }
     for slot in carry.iter_mut().rev() {
-        *slot = (state & (N_MACHINE_STATES - 1)) as u8;
+        *slot = (state & (N_MACHINE_STATES as u128 - 1)) as u8;
         state >>= 2;
     }
 }
@@ -720,6 +720,9 @@ fn state_space_len(context: &NodeSetContext) -> usize {
     }
     for prior in &context.priors {
         for bits in [prior.root_bits, prior.parent_bits] {
+            if bits >= usize::BITS as usize {
+                return usize::MAX;
+            }
             let Some(next) = len.checked_mul(1usize << bits) else {
                 return usize::MAX;
             };
@@ -732,9 +735,9 @@ fn state_space_len(context: &NodeSetContext) -> usize {
 /// One reachable DP state of a column.
 #[derive(Clone, Copy)]
 struct Reachable {
-    state: u64,
+    state: u128,
     score: f64,
-    previous: u64,
+    previous: u128,
     mask: u32,
 }
 
@@ -791,7 +794,7 @@ fn viterbi<T: Transducer>(context: &NodeSetContext, model: &T) -> Option<(f64, V
         mask: 0,
     }];
     let mut next: Vec<Reachable> = Vec::new();
-    let mut back: Vec<(u64, u64, u32)> = Vec::new();
+    let mut back: Vec<(u128, u128, u32)> = Vec::new();
     let mut back_starts: Vec<usize> = Vec::with_capacity(n_blocks + 1);
 
     // Small state spaces use a dense score table (O(1) instead of a linear scan
@@ -803,12 +806,12 @@ fn viterbi<T: Transducer>(context: &NodeSetContext, model: &T) -> Option<(f64, V
     } else {
         Vec::new()
     };
-    let mut dense_from: Vec<(u64, u32)> = if dense {
+    let mut dense_from: Vec<(u128, u32)> = if dense {
         vec![(0, 0); dense_score.len()]
     } else {
         Vec::new()
     };
-    let mut touched: Vec<u64> = Vec::new();
+    let mut touched: Vec<u128> = Vec::new();
 
     for block in 0..n_blocks {
         back_starts.push(back.len());
@@ -961,7 +964,7 @@ fn viterbi<T: Transducer>(context: &NodeSetContext, model: &T) -> Option<(f64, V
     back_starts.push(back.len());
 
     let mut best_score = f64::NEG_INFINITY;
-    let mut best_state = u64::MAX;
+    let mut best_state = u128::MAX;
     for entry in &previous {
         decode_state(entry.state, &mut carry, &mut contexts, &context.priors);
         let mut total = entry.score + context.potential_base;
@@ -978,7 +981,7 @@ fn viterbi<T: Transducer>(context: &NodeSetContext, model: &T) -> Option<(f64, V
             best_state = entry.state;
         }
     }
-    if best_state == u64::MAX {
+    if best_state == u128::MAX {
         return None;
     }
 

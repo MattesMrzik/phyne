@@ -821,11 +821,12 @@ mod private_tests {
     }
 
     #[test]
-    #[should_panic(expected = "at most 63 bits are supported")]
-    fn rspr_state_space_too_large_panics_before_reestimation() {
+    fn rspr_state_space_larger_than_64_bits_reestimates() {
+        use crate::likelihood::TreeSearchCost;
         use crate::optimisers::rooted_spr;
 
-        // The path has 16 nodes (within the node limit) but needs 64 state bits.
+        // The path has 16 nodes (within the node limit) and needs more than 64
+        // state bits.
         let phylo = long_caterpillar_phylo(15);
         phylo.check_dollos_constraint().unwrap();
         let model = MyTKFTransducer::default();
@@ -835,6 +836,27 @@ mod private_tests {
         let regraft = cost.phylo().tree.by_id("L16").idx;
         let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
         cost.update_tree(new_tree);
+        assert!(TreeSearchCost::cost(&cost).is_finite());
+    }
+
+    #[test]
+    fn rspr_alifritz_13_node_path_reestimates() {
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::rooted_spr;
+        use crate::tkf_model::transducer::Tkf92Alifritz;
+
+        // A 13-node non-root path with both Alifritz priors needing one context
+        // bit each needs 2 * 27 edge bits + 13 context bits = 67 state bits.
+        let phylo = long_caterpillar_phylo(13);
+        phylo.check_dollos_constraint().unwrap();
+        let model = Tkf92Alifritz::default();
+        let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
+
+        let prune = cost.phylo().tree.by_id("L0").idx;
+        let regraft = cost.phylo().tree.by_id("L13").idx;
+        let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+        cost.update_tree(new_tree);
+        assert!(TreeSearchCost::cost(&cost).is_finite());
     }
 
     #[test]
