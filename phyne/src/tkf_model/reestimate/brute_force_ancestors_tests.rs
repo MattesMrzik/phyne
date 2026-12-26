@@ -19,7 +19,8 @@ use crate::tkf_model::reestimate::cache::possible_assignments_of_edge;
 use crate::tkf_model::reestimate::mapping_from_node_seq;
 use crate::tkf_model::tests::get_mapping_for_any_node;
 use crate::tkf_model::{
-    EdgeSeqsReestimator, TKF92IndelModel, TKFIndelCost, TKFIndelCostBuilder, TKFModel,
+    EdgeSeqsReestimator, GeneralizedEdgeReestimator, TKF92IndelModel, TKFIndelCost,
+    TKFIndelCostBuilder, TKFModel,
 };
 use crate::tree::NodeIdx;
 
@@ -463,6 +464,69 @@ fn tkf92_reestimate_large_tree_for_file_iterative() {
             node,
         );
         // Create a clean cost to compare against
+        let clean_cost =
+            TKFIndelCostBuilder::new(tkf_indel_model.clone(), reestimator.phylo().clone()).build();
+        let logl_from_clean_cost = clean_cost.cost();
+
+        assert_relative_eq!(max_dp, logl_from_clean_cost, epsilon = 1e-10);
+        assert_relative_eq!(max_dp, max_brute_force, epsilon = 1e-10);
+        assert_ne!(max_dp, f64::NEG_INFINITY);
+        assert!(logl_from_clean_cost >= prev_logl);
+        prev_logl = logl_from_clean_cost;
+    }
+}
+
+#[test]
+#[cfg_attr(feature = "ci_coverage", ignore)]
+fn generalized_reestimator_matches_brute_force_examples() {
+    let dir = Path::new("data/tkf/reestimate/");
+    let msa = dir.join("masa.fasta");
+    let tree = dir.join("tree.newick");
+
+    let phylo = PhyloInfoBuilder::with_attrs(msa, tree)
+        .build_with_ancestors()
+        .unwrap();
+    phylo.check_dollos_constraint().unwrap();
+    let lambda = 1.0;
+    let mu = 2.0;
+    let r = 0.3;
+
+    assert!(!block_borders_enforced_by_ancestral_seqs(&phylo.msa));
+
+    let precalculated_file = dir.join("precalculated_brute_force_maxes.csv");
+    let mut iteration_info = Vec::<IterationInfo>::new();
+    load_precalculated_brute_force_maxes(&precalculated_file, &mut iteration_info);
+
+    let tkf_indel_model = TKF92IndelModel::new(&[lambda, mu, r]).unwrap();
+    let mut reestimator_cost =
+        TKFIndelCostBuilder::new(tkf_indel_model.clone(), phylo.clone()).build();
+    let mut prev_logl = reestimator_cost.clone().cost();
+    let mut rng = FakeGenerator::default();
+    let mut reestimator = GeneralizedEdgeReestimator::new(&mut reestimator_cost, &mut rng);
+
+    let repeat = 5;
+    let nodes = phylo
+        .tree
+        .postorder()
+        .iter()
+        .filter(|node| *node != &phylo.tree.root && !phylo.tree.node(node).children.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .repeat(repeat);
+
+    for (iteration, node) in nodes.into_iter().enumerate() {
+        let parent = phylo.tree.parent(&node).unwrap();
+        let max_dp = reestimator.reestimate_unchecked(&[parent, node]);
+        let cost_for_brute_force =
+            TKFIndelCostBuilder::new(tkf_indel_model.clone(), reestimator.phylo().clone()).build();
+        let _ = cost_for_brute_force.cost();
+        let max_brute_force = calc_or_lookup_brute_force_max(
+            iteration,
+            &iteration_info,
+            &precalculated_file,
+            &cost_for_brute_force.clone(),
+            &node,
+        );
         let clean_cost =
             TKFIndelCostBuilder::new(tkf_indel_model.clone(), reestimator.phylo().clone()).build();
         let logl_from_clean_cost = clean_cost.cost();
