@@ -173,4 +173,48 @@ mod private_tests {
             epsilon = 1e-10
         );
     }
+
+    #[test]
+    fn combined_cost_supports_rspr_updates() {
+        use crate::likelihood::TreeSearchCost;
+        use crate::optimisers::{rooted_spr, Compatible, RsprOptimiser};
+        use crate::substitution_models::{dna_models::JC69, SubstModel};
+
+        fn assert_compatible<C: Compatible<RsprOptimiser>>() {}
+        assert_compatible::<TransducerCost<JC69, MyTKFTransducer, MASA>>();
+
+        let tree = tree!("(((A:1.0,B:1.0)I1:1.0,C:1.0)I2:1.0,(D:1.0,E:1.0)I3:1.0)R;");
+        let seqs = Sequences::new_unchecked(vec![
+            record!("R", b"A--AA"),
+            record!("I2", b"A---A"),
+            record!("I3", b"A-AA-"),
+            record!("I1", b"AA--A"),
+            record!("A", b"AA--A"),
+            record!("B", b"AA--A"),
+            record!("C", b"A----"),
+            record!("D", b"A-AA-"),
+            record!("E", b"A-AA-"),
+        ]);
+        let phylo = MASA::from_aligned_with_ancestral(seqs, tree).unwrap();
+        phylo.check_dollos_constraint().unwrap();
+        let model = MyTKFTransducer::default();
+        let subst = SubstModel::<JC69>::new(&[0.25; 4], &[]).unwrap();
+        let mut combined = TransducerCostBuilder::new(model.clone(), subst.clone(), phylo)
+            .build()
+            .unwrap();
+        let _ = TreeSearchCost::cost(&combined);
+
+        let prune = combined.phylo().tree.by_id("A").idx;
+        let regraft = combined.phylo().tree.by_id("D").idx;
+        let new_tree = rooted_spr(&combined.phylo().tree, &prune, &regraft).unwrap();
+        combined.update_tree(new_tree);
+
+        combined.phylo().check_dollos_constraint().unwrap();
+        let after = TreeSearchCost::cost(&combined);
+        assert!(after.is_finite());
+        let fresh = TransducerCostBuilder::new(model, subst, combined.phylo().clone())
+            .build()
+            .unwrap();
+        assert_relative_eq!(after, TreeSearchCost::cost(&fresh), epsilon = 1e-8);
+    }
 }

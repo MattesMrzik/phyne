@@ -36,9 +36,8 @@ impl<A: Alignment> Compatible<NniOptimiser> for BasicParsimonyCost<A> {}
 impl<C: Compatible<SprOptimiser>> Compatible<RsprOptimiser> for C {}
 impl<T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFIndelCost<T, AA> {}
 impl<Q: QMatrix, T: TKFM, AA: AncestralAlignment> Compatible<NniOptimiser> for TKFCost<Q, T, AA> {}
-// The transducer costs support single rooted NNI topology updates; the
-// transducer indel cost additionally supports single rooted rSPR updates whose
-// re-estimation path fits the joint DP limits (see
+// The transducer costs support single rooted NNI and rooted rSPR topology
+// updates whose re-estimation path fits the joint DP limits (see
 // `TransducerIndelCost::update_tree`).
 impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
     for TransducerCost<Q, T, AA>
@@ -46,6 +45,10 @@ impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<Nni
 }
 impl<T: Transducer, AA: AncestralAlignment> Compatible<NniOptimiser>
     for TransducerIndelCost<T, AA>
+{
+}
+impl<Q: QMatrix + Display, T: Transducer, AA: AncestralAlignment> Compatible<RsprOptimiser>
+    for TransducerCost<Q, T, AA>
 {
 }
 impl<T: Transducer, AA: AncestralAlignment> Compatible<RsprOptimiser>
