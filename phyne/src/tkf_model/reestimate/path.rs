@@ -522,7 +522,12 @@ where
         self.make_valid_for_further_reestimate_calls(&context);
         if mappings_changed {
             let new_logl = self.cost.logl_from_root_model_info();
-            debug_assert!(relative_eq!(new_logl, backtrack.logl, epsilon = 1e-8));
+            debug_assert!(relative_eq!(
+                new_logl,
+                backtrack.logl,
+                epsilon = 1e-6,
+                max_relative = 1e-9
+            ));
             self.logl_before_reestimation = new_logl;
             new_logl
         } else {

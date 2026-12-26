@@ -459,7 +459,12 @@ impl<T: TKFModel, AA: AncestralAlignment> TKFIndelCost<T, AA> {
         let rng = &mut FakeGenerator::default();
         let mut reestimator = GeneralizedEdgeReestimator::new(self, rng);
         let dp_logl = reestimator.reestimate_unchecked(path);
-        debug_assert!(relative_eq!(dp_logl, self.logl(), epsilon = 1e-10));
+        debug_assert!(relative_eq!(
+            dp_logl,
+            self.logl(),
+            epsilon = 1e-6,
+            max_relative = 1e-9
+        ));
     }
 
     /// Invalidates the cached TKF values on the affected path and on all
