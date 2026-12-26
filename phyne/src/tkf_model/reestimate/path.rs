@@ -914,6 +914,40 @@ mod private_tests {
     }
 
     #[test]
+    fn tkf91_and_fixed_tkf92_rspr_updates() {
+        use crate::tkf_model::{TKF91IndelModel, TKF92FixedIndelModel};
+
+        for model91 in [TKF91IndelModel::new(&[0.4, 0.8]).unwrap()] {
+            let phylo = spr_test_phylo();
+            let mut cost = TKFIndelCostBuilder::new(model91.clone(), phylo).build();
+            let _ = TreeSearchCost::cost(&cost);
+            let prune = cost.phylo.tree.by_id("A").idx;
+            let regraft = cost.phylo.tree.by_id("D").idx;
+            let new_tree = rooted_spr(&cost.phylo.tree, &prune, &regraft).unwrap();
+            cost.update_tree(new_tree);
+            cost.phylo.check_dollos_constraint().unwrap();
+            let after = TreeSearchCost::cost(&cost);
+            assert!(after.is_finite());
+            let fresh = TKFIndelCostBuilder::new(model91, cost.phylo.clone()).build();
+            assert_relative_eq!(after, TreeSearchCost::cost(&fresh), epsilon = 1e-8);
+        }
+
+        let fixed = TKF92FixedIndelModel::new(&[0.4, 0.5, 0.8], vec![5]).unwrap();
+        let phylo = spr_test_phylo();
+        let mut cost = TKFIndelCostBuilder::new(fixed.clone(), phylo).build();
+        let _ = TreeSearchCost::cost(&cost);
+        let prune = cost.phylo.tree.by_id("A").idx;
+        let regraft = cost.phylo.tree.by_id("I3").idx;
+        let new_tree = rooted_spr(&cost.phylo.tree, &prune, &regraft).unwrap();
+        cost.update_tree(new_tree);
+        cost.phylo.check_dollos_constraint().unwrap();
+        let after = TreeSearchCost::cost(&cost);
+        assert!(after.is_finite());
+        let fresh = TKFIndelCostBuilder::new(fixed, cost.phylo.clone()).build();
+        assert_relative_eq!(after, TreeSearchCost::cost(&fresh), epsilon = 1e-8);
+    }
+
+    #[test]
     fn tkf_cost_updates_r_estimation_after_rspr() {
         let phylo = spr_test_phylo();
         let model = TKF92IndelModel::new(&[0.4, 0.5, 0.8]).unwrap();
