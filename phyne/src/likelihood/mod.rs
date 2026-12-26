@@ -24,11 +24,7 @@ pub trait TreeSearchCost {
     // update_tree implies that the tree is a valid modification of the existing tree (e.g. an SPR move),
     // and that the dirty_nodes are the nodes that have changed, but this is not enforced by the trait.
     // TODO: enforce this in the trait.
-    /// Updates the tree and invalidates cached values after a tree move.
-    ///
-    /// Returns an error if the move cannot be applied or its required cache
-    /// updates are not supported by this cost.
-    fn update_tree(&mut self, tree: Tree) -> Result<()>;
+    fn update_tree(&mut self, tree: Tree);
     fn tree(&self) -> &Tree;
     fn blen_optimisation(&self) -> bool {
         true

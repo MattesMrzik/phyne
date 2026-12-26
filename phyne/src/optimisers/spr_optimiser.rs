@@ -214,7 +214,7 @@ pub(crate) fn calc_spr_cost_with_blen_opt<C: TreeSearchCost + Clone + Display>(
 ) -> Result<MoveCostInfo> {
     let mut new_tree = rooted_spr(cost_fn.tree(), &prune_location, &regraft)?;
 
-    cost_fn.update_tree(new_tree.clone())?;
+    cost_fn.update_tree(new_tree.clone());
 
     let mut move_cost = cost_fn.cost();
     // Branch length optimisation is skipped if the model does not support branch lengths

@@ -16,7 +16,6 @@ use crate::tree::{
     NodeIdx::{self, Internal, Leaf},
     Tree,
 };
-use crate::Result;
 
 #[derive(Debug, Clone)]
 pub struct DolloParsimonyCost<S: ParsimonyScoring, A: Alignment> {
@@ -151,13 +150,12 @@ impl<S: ParsimonyScoring, A: Alignment> TreeSearchCost for DolloParsimonyCost<S,
         -self.score()
     }
 
-    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+    fn update_tree(&mut self, tree: Tree) {
         self.info.tree = tree;
         for idx in self.info.tree.dirty.ones() {
             self.tmp.borrow_mut().node_info_valid[idx] = false;
         }
         self.info.tree.clean();
-        Ok(())
     }
 
     fn tree(&self) -> &Tree {
@@ -314,7 +312,7 @@ mod private_tests {
 
         assert_eq!(cost.score(), 1.0);
 
-        cost.update_tree(info.tree).unwrap();
+        cost.update_tree(info.tree);
         assert_eq!(cost.score(), 1.0);
     }
 
@@ -339,7 +337,7 @@ mod private_tests {
 
         assert_eq!(cost.score(), 4.0);
 
-        cost.update_tree(tree).unwrap();
+        cost.update_tree(tree);
         assert_eq!(cost.score(), 4.0);
     }
 }

@@ -168,14 +168,13 @@ impl<Q: QMatrix, A: Alignment> TreeSearchCost for SubstitutionCost<Q, A> {
         self.logl(&self.info)
     }
 
-    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+    fn update_tree(&mut self, tree: Tree) {
         self.info.tree = tree;
         for idx in self.info.tree.dirty.ones() {
             self.tmp.borrow_mut().node_info_valid[idx] = false;
             self.tmp.borrow_mut().node_models_valid[idx] = false;
         }
         self.info.tree.clean();
-        Ok(())
     }
 
     fn tree(&self) -> &Tree {

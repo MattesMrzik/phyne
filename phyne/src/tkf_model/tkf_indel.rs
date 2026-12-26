@@ -579,7 +579,7 @@ impl<T: TKFModel, AA: AncestralAlignment> TreeSearchCost for TKFIndelCost<T, AA>
         self.logl()
     }
 
-    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+    fn update_tree(&mut self, tree: Tree) {
         let mut dirty_nodes = vec![];
         let mut model_info = self.model_info.borrow_mut();
         for idx in tree.dirty.ones() {
@@ -597,7 +597,6 @@ impl<T: TKFModel, AA: AncestralAlignment> TreeSearchCost for TKFIndelCost<T, AA>
             self.fix_phylo_after_nni(&v2);
         }
         self.phylo.tree.clean();
-        Ok(())
     }
 
     fn tree(&self) -> &Tree {

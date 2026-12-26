@@ -1001,7 +1001,7 @@ fn tkf_update_tree() {
     let child_idx = &phylo.tree.by_id("A1").idx;
     let new_tree = rooted_nni(&phylo.tree, node_idx, child_idx).unwrap();
     let new_tree_newick = new_tree.to_newick();
-    tkf_cost.update_tree(new_tree).unwrap();
+    tkf_cost.update_tree(new_tree);
 
     assert_eq!(new_tree_newick, tkf_cost.tree().to_newick());
     let new_logl = TreeSearchCost::cost(&tkf_cost);

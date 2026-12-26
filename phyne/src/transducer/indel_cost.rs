@@ -29,7 +29,7 @@ use crate::transducer::{
 use crate::tree::NodeIdx;
 use crate::tree::NodeIdx::{Internal, Leaf};
 use crate::tree::Tree;
-use crate::{bail, Result};
+use crate::Result;
 
 lazy_static! {
     static ref DUMMY_FREQS: DVector<f64> = DVector::<f64>::zeros(0);
@@ -309,10 +309,9 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
         self.logl()
     }
 
-    fn update_tree(&mut self, tree: Tree) -> Result<()> {
+    fn update_tree(&mut self, tree: Tree) {
         if self.phylo.tree.len() != tree.len() || self.phylo.tree.root != tree.root {
-            bail!(
-                TreeMove,
+            panic!(
                 "tree update changed the node set or root; only topology moves preserving \
                  both are supported"
             );
@@ -325,10 +324,9 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
         });
 
         let reestimation_path = if topology_changed {
-            let path = topology_update_path(old_tree, &tree)?;
+            let path = topology_update_path(old_tree, &tree);
             if path.len() > MAX_SET_NODES {
-                bail!(
-                    AncestralAlignment,
+                panic!(
                     "tree update requires re-estimating {} nodes on the \
                      prune_par-prune_grandparent path, but joint re-estimation supports \
                      at most {MAX_SET_NODES} nodes",
@@ -337,8 +335,7 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
             }
             let state_bits = reestimation_state_bits(&tree, &self.model, &path);
             if state_bits > MAX_SET_STATE_BITS {
-                bail!(
-                    AncestralAlignment,
+                panic!(
                     "tree update requires a re-estimation state space of {state_bits} bits \
                      on the prune_par-prune_grandparent path, but at most \
                      {MAX_SET_STATE_BITS} bits are supported"
@@ -379,9 +376,9 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
         self.phylo.tree.clean();
 
         if let Some(path) = reestimation_path {
-            self.reestimate_nodes(&path)?;
+            self.reestimate_nodes(&path)
+                .expect("joint re-estimation after a tree move should succeed");
         }
-        Ok(())
     }
 
     fn tree(&self) -> &Tree {
@@ -434,26 +431,22 @@ fn tree_path(tree: &Tree, start: NodeIdx, end: NodeIdx) -> Vec<NodeIdx> {
 /// sets are internal nodes lying on one path: for an rSPR this is the path
 /// from `prune_par` to `prune_grandparent` in the new tree (including any
 /// intermediate nodes), and for an NNI it is the affected parent-child pair.
-fn topology_update_path(old_tree: &Tree, new_tree: &Tree) -> Result<Vec<NodeIdx>> {
+fn topology_update_path(old_tree: &Tree, new_tree: &Tree) -> Vec<NodeIdx> {
     let changed: Vec<NodeIdx> = old_tree
         .iter()
         .filter(|node| sorted_children(old_tree, &node.idx) != sorted_children(new_tree, &node.idx))
         .map(|node| node.idx)
         .collect();
 
-    if changed.is_empty() {
-        bail!(
-            TreeMove,
-            "tree update changed topology without changing any node's children"
-        );
-    }
-    if changed.len() > 3 {
-        bail!(
-            TreeMove,
-            "unsupported topology update: child sets changed at {} nodes",
-            changed.len()
-        );
-    }
+    assert!(
+        !changed.is_empty(),
+        "tree update changed topology without changing any node's children"
+    );
+    assert!(
+        changed.len() <= 3,
+        "unsupported topology update: child sets changed at {} nodes",
+        changed.len()
+    );
 
     let mut path = Vec::new();
     for (index, start) in changed.iter().enumerate() {
@@ -467,23 +460,17 @@ fn topology_update_path(old_tree: &Tree, new_tree: &Tree) -> Result<Vec<NodeIdx>
     if path.is_empty() {
         path.push(changed[0]);
     }
-    if changed.iter().any(|node| !path.contains(node)) {
-        bail!(
-            TreeMove,
-            "unsupported topology update: affected internal nodes do not lie on a \
-             single path"
-        );
-    }
-    if path
-        .iter()
-        .any(|node| !matches!(node, crate::tree::NodeIdx::Internal(_)))
-    {
-        bail!(
-            TreeMove,
-            "unsupported topology update: re-estimation path contains a leaf"
-        );
-    }
-    Ok(path)
+    assert!(
+        changed.iter().all(|node| path.contains(node)),
+        "unsupported topology update: affected internal nodes do not lie on a \
+         single path"
+    );
+    assert!(
+        path.iter()
+            .all(|node| matches!(node, crate::tree::NodeIdx::Internal(_))),
+        "unsupported topology update: re-estimation path contains a leaf"
+    );
+    path
 }
 
 /// Number of bits the re-estimation Viterbi state needs for `nodes` on `tree`.
@@ -701,7 +688,7 @@ mod private_tests {
         let i1 = cost.phylo().tree.by_id("I1").idx;
         let a = cost.phylo().tree.by_id("A").idx;
         let new_tree = rooted_nni(&cost.phylo().tree, &i1, &a).unwrap();
-        cost.update_tree(new_tree).unwrap();
+        cost.update_tree(new_tree);
 
         let after = cost.logl();
         assert!(
@@ -732,7 +719,7 @@ mod private_tests {
         let a = cost.phylo().tree.by_id("A").idx;
         let mut new_tree = rooted_nni(&cost.phylo().tree, &i1, &a).unwrap();
         new_tree.set_blen(&i1, 2.5);
-        cost.update_tree(new_tree).unwrap();
+        cost.update_tree(new_tree);
 
         // The cached machine for the dirty edge must have been rebuilt for the
         // new branch length, so the cached cost equals a from-scratch cost.
@@ -754,7 +741,7 @@ mod private_tests {
         let i1 = cost.phylo().tree.by_id("I1").idx;
         let mut tree = cost.phylo().tree.clone();
         tree.set_blen(&i1, 2.5);
-        cost.update_tree(tree).unwrap();
+        cost.update_tree(tree);
 
         // The dirty node's machine was invalidated and is rebuilt on demand.
         assert!(!cost.info.borrow().machines_valid.contains(usize::from(i1)));
@@ -779,7 +766,7 @@ mod private_tests {
             let prune = cost.phylo().tree.by_id("A").idx;
             let regraft = cost.phylo().tree.by_id(regraft_id).idx;
             let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
-            cost.update_tree(new_tree).unwrap();
+            cost.update_tree(new_tree);
 
             // Re-estimating the path from prune_par to prune_grandparent must
             // leave a Dollo-valid ancestral alignment.
@@ -809,40 +796,45 @@ mod private_tests {
         // The rSPR optimiser may optimise the regraft branch before returning
         // the move.
         new_tree.set_blen(&regraft, 2.5);
-        cost.update_tree(new_tree).unwrap();
+        cost.update_tree(new_tree);
 
         let fresh = TransducerIndelCostBuilder::new(model, cost.phylo().clone()).build();
         assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
     }
 
     #[test]
-    fn rspr_path_too_long_bails_before_reestimation() {
+    #[should_panic(expected = "supports at most 16 nodes")]
+    fn rspr_path_too_long_panics_before_reestimation() {
         use crate::optimisers::rooted_spr;
 
         // Moving L0 to the far end of the caterpillar makes the new path from
-        // prune_par I1 to prune_grandparent I2 traverse the whole internal
-        // tree: 17 nodes for 16 internals, or 16 nodes but 64 state bits for 15.
-        for (n_internal, expected) in [
-            (16, "supports at most 16 nodes"),
-            (15, "at most 63 bits are supported"),
-        ] {
-            let phylo = long_caterpillar_phylo(n_internal);
-            phylo.check_dollos_constraint().unwrap();
-            let model = MyTKFTransducer::default();
-            let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
-            let old_tree = cost.phylo().tree.clone();
+        // prune_par I1 to prune_grandparent I2 traverse 17 internal nodes.
+        let phylo = long_caterpillar_phylo(16);
+        phylo.check_dollos_constraint().unwrap();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
 
-            let prune = cost.phylo().tree.by_id("L0").idx;
-            let regraft_id = format!("L{}", n_internal + 1);
-            let regraft = cost.phylo().tree.by_id(&regraft_id).idx;
-            let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
-            let err = cost.update_tree(new_tree).unwrap_err();
-            assert!(
-                err.to_string().contains(expected),
-                "unexpected error: {err}"
-            );
-            assert_eq!(cost.phylo().tree, old_tree);
-        }
+        let prune = cost.phylo().tree.by_id("L0").idx;
+        let regraft = cost.phylo().tree.by_id("L17").idx;
+        let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+        cost.update_tree(new_tree);
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 63 bits are supported")]
+    fn rspr_state_space_too_large_panics_before_reestimation() {
+        use crate::optimisers::rooted_spr;
+
+        // The path has 16 nodes (within the node limit) but needs 64 state bits.
+        let phylo = long_caterpillar_phylo(15);
+        phylo.check_dollos_constraint().unwrap();
+        let model = MyTKFTransducer::default();
+        let mut cost = TransducerIndelCostBuilder::new(model, phylo).build();
+
+        let prune = cost.phylo().tree.by_id("L0").idx;
+        let regraft = cost.phylo().tree.by_id("L16").idx;
+        let new_tree = rooted_spr(&cost.phylo().tree, &prune, &regraft).unwrap();
+        cost.update_tree(new_tree);
     }
 
     #[test]
@@ -866,7 +858,7 @@ mod private_tests {
             .unwrap();
         assert!(info.cost.is_finite());
 
-        cost.update_tree(info.tree).unwrap();
+        cost.update_tree(info.tree);
         assert_relative_eq!(cost.logl(), info.cost, epsilon = 1e-8);
     }
 

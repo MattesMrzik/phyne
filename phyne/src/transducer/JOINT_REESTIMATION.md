@@ -180,10 +180,10 @@ for an rSPR it is the path from `prune_par` to `prune_grandparent` in the new
 tree (via `regraft_parent`), including all intermediate internal nodes.
 
 Before mutating the tree, `update_tree` checks the joint-DP limits
-(`MAX_SET_NODES = 16` and `MAX_SET_STATE_BITS = 63`) and returns an error via
-`bail!` if the path is too long. Changed branch-length machines and edges
-affected by the rewiring are invalidated from the old/new tree diff, and the
-re-estimator invalidates all edges incident to the re-estimated path.
+(`MAX_SET_NODES = 16` and `MAX_SET_STATE_BITS = 63`) and panics if the path is
+too long. Changed branch-length machines and edges affected by the rewiring
+are invalidated from the old/new tree diff, and the re-estimator invalidates
+all edges incident to the re-estimated path.
 
 ## Validation
 

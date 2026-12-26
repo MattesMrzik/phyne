@@ -194,7 +194,7 @@ where
                 curr_cost = o.final_cost;
                 let mut tree = o.cost.tree().clone();
                 tree.dirty();
-                self.c.update_tree(tree)?;
+                self.c.update_tree(tree);
             }
         }
 
@@ -237,7 +237,7 @@ where
                     // For tkf we would have to call the dp re-estimate again here again, even
                     // though it is already computed once during the best_move_at_location call.
                     // See issue #141 https://github.com/acg-team/phyne/issues/141
-                    cost_fn.update_tree(best_tree)?;
+                    cost_fn.update_tree(best_tree);
                     info!("    {move_opti} move applied, new cost {best_cost}");
                     Ok(best_cost)
                 } else {

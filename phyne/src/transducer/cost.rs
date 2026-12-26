@@ -88,10 +88,9 @@ impl<Q: QMatrix, T: Transducer, AA: AncestralAlignment> TreeSearchCost
         TreeSearchCost::cost(&self.indel_cost) + TreeSearchCost::cost(&self.subst_cost)
     }
 
-    fn update_tree(&mut self, tree: Tree) -> crate::Result<()> {
-        self.indel_cost.update_tree(tree.clone())?;
-        self.subst_cost.update_tree(tree)?;
-        Ok(())
+    fn update_tree(&mut self, tree: Tree) {
+        self.indel_cost.update_tree(tree.clone());
+        self.subst_cost.update_tree(tree);
     }
 
     fn tree(&self) -> &Tree {
