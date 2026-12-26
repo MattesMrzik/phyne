@@ -3,7 +3,6 @@ use std::fmt::Display;
 
 use approx::relative_eq;
 use fixedbitset::FixedBitSet;
-use itertools::Itertools;
 use lazy_static::lazy_static;
 use nalgebra::{DMatrix, DVector};
 
@@ -12,9 +11,9 @@ use crate::evolutionary_models::FreqVector;
 use crate::likelihood::{ModelSearchCost, ParamRange, TreeSearchCost};
 use crate::phylo_info::PhyloInfo;
 use crate::random::FakeGenerator;
-use crate::tkf_model::reestimate::EdgeSeqsReestimator;
+use crate::tkf_model::reestimate::{GeneralizedEdgeReestimator, MAX_REESTIMATION_NODES};
 use crate::tree::NodeIdx::{self, Internal, Leaf};
-use crate::tree::Tree;
+use crate::tree::{sorted_children, topology_update_path, Tree};
 use crate::{bail, bug, Result};
 
 lazy_static! {
@@ -449,32 +448,36 @@ impl<T: TKFModel, AA: AncestralAlignment> TKFIndelCost<T, AA> {
         }
     }
 
-    /// After an NNI move was applied in [`Self::update_tree`] the ancestral sequences might not be
-    /// valid anymore and must be re-estimated.
-    ///
-    /// Also sets tmp node values to [`invalid`](`Self::invalidate_nodes_after_nni`).
-    fn fix_phylo_after_nni(&mut self, v2: &NodeIdx) {
-        self.invalidate_nodes_after_nni(v2);
+    /// After a topology move was applied in [`Self::update_tree`] the ancestral
+    /// sequences might not be valid anymore and must be re-estimated on the
+    /// affected internal path.
+    fn fix_phylo_after_topology_change(&mut self, path: &[NodeIdx]) {
+        self.invalidate_nodes_for_reestimation(path);
         // TODO: For now we use the FakeGenerator to have deterministic behavior, but in the future
         // we should use a proper RNG here. But pass the RNG from outside and not
         // create a new one each time, see issue #142 https://github.com/acg-team/phyne/issues/142
         let rng = &mut FakeGenerator::default();
-        let mut reestimator = EdgeSeqsReestimator::new(self, rng);
-        let dp_logl = reestimator.reestimate_unchecked(v2);
+        let mut reestimator = GeneralizedEdgeReestimator::new(self, rng);
+        let dp_logl = reestimator.reestimate_unchecked(path);
         debug_assert!(relative_eq!(dp_logl, self.logl(), epsilon = 1e-10));
     }
 
-    /// The tree movers mark nodes as dirty assuming the cost marginalises the
-    /// ancestral sequences, but for the TKF indel cost we include a specific ancestral alignment
-    /// and therefore after a tree move the direct children of the affected nodes
-    /// must also be marked dirty, because their events may have changed.
-    fn invalidate_nodes_after_nni(&mut self, v2: &NodeIdx) {
-        let mut nodes_to_invalidate = self.phylo.tree.node(v2).children.clone();
-        if let Some(sibling) = self.phylo.tree.sibling(v2) {
-            nodes_to_invalidate.push(sibling);
+    /// Invalidates the cached TKF values on the affected path and on all
+    /// edges incident to the re-estimated nodes.
+    fn invalidate_nodes_for_reestimation(&mut self, path: &[NodeIdx]) {
+        let mut nodes = Vec::new();
+        for node in path {
+            if !nodes.contains(node) {
+                nodes.push(*node);
+            }
+            for child in self.phylo.tree.children(node) {
+                if !nodes.contains(child) {
+                    nodes.push(*child);
+                }
+            }
         }
         let model_info = &mut self.model_info.borrow_mut();
-        for node_idx in nodes_to_invalidate {
+        for node_idx in nodes {
             let idx = usize::from(node_idx);
             model_info.valid.set(idx, false);
             model_info.valid_for_reestimation.set(idx, false);
@@ -580,58 +583,70 @@ impl<T: TKFModel, AA: AncestralAlignment> TreeSearchCost for TKFIndelCost<T, AA>
     }
 
     fn update_tree(&mut self, tree: Tree) {
-        let mut dirty_nodes = vec![];
-        let mut model_info = self.model_info.borrow_mut();
-        for idx in tree.dirty.ones() {
-            model_info.valid.set(idx, false);
-            model_info.valid_for_reestimation.set(idx, false);
-            dirty_nodes.push(idx);
+        if self.phylo.tree.len() != tree.len() || self.phylo.tree.root != tree.root {
+            panic!(
+                "tree update changed the node set or root; only topology moves preserving \
+                 both are supported"
+            );
         }
-        drop(model_info);
 
-        // We have to call this before setting the new tree.
-        let reason = update_reason(&self.phylo.tree, &tree, &dirty_nodes);
+        let old_tree = &self.phylo.tree;
+        let topology_changed = old_tree.iter().any(|node| {
+            node.parent != tree.node(&node.idx).parent
+                || sorted_children(old_tree, &node.idx) != sorted_children(&tree, &node.idx)
+        });
+
+        let reestimation_path = if topology_changed {
+            let path = topology_update_path(old_tree, &tree);
+            if path.len() > MAX_REESTIMATION_NODES {
+                panic!(
+                    "tree update requires re-estimating {} nodes on the \
+                     prune_par-prune_grandparent path, but joint re-estimation supports \
+                     at most {MAX_REESTIMATION_NODES} nodes",
+                    path.len()
+                );
+            }
+            Some(path)
+        } else {
+            None
+        };
+
+        {
+            let mut model_info = self.model_info.borrow_mut();
+            for node in old_tree.iter() {
+                let new_node = tree.node(&node.idx);
+                let idx = usize::from(node.idx);
+                let children_changed =
+                    sorted_children(old_tree, &node.idx) != sorted_children(&tree, &node.idx);
+                if node.parent != new_node.parent || node.blen != new_node.blen || children_changed
+                {
+                    model_info.valid.set(idx, false);
+                    model_info.valid_for_reestimation.set(idx, false);
+                }
+                if children_changed {
+                    for child in old_tree
+                        .children(&node.idx)
+                        .iter()
+                        .chain(tree.children(&node.idx))
+                    {
+                        let child_idx = usize::from(*child);
+                        model_info.valid.set(child_idx, false);
+                        model_info.valid_for_reestimation.set(child_idx, false);
+                    }
+                }
+            }
+        }
+
         self.phylo.tree = tree;
 
-        if let TreeUpdateReason::NNI(v2) = reason {
-            self.fix_phylo_after_nni(&v2);
+        if let Some(path) = reestimation_path {
+            self.fix_phylo_after_topology_change(&path);
         }
         self.phylo.tree.clean();
     }
 
     fn tree(&self) -> &Tree {
         &self.phylo.tree
-    }
-}
-
-/// Returns the reason for the tree update.
-///
-/// We only care whether the update was an NNI or not,
-/// because for NNI we have to reestimate the edge sequences.
-enum TreeUpdateReason {
-    /// The tree was updated and topology changed due to an NNI move; contains the child node of the NNI edge.
-    /// Other topology changes are not supported yet, see [`crate::optimisers::Compatible`].
-    #[allow(clippy::upper_case_acronyms)]
-    NNI(NodeIdx),
-    /// The tree was updated, but topology did not change (e.g., branch length update).
-    Other,
-}
-
-fn update_reason(prev_tree: &Tree, new_tree: &Tree, dirty_nodes: &[usize]) -> TreeUpdateReason {
-    if dirty_nodes.len() != 1 {
-        return TreeUpdateReason::Other;
-    }
-    let dirty_node_id = dirty_nodes[0];
-    let dirty_node_idx = prev_tree.nodes[dirty_node_id].idx;
-    let mut previous_children = prev_tree.children(&dirty_node_idx).iter().collect_vec();
-    let mut new_children = new_tree.children(&dirty_node_idx).iter().collect_vec();
-    previous_children.sort();
-    new_children.sort();
-
-    if previous_children != new_children {
-        TreeUpdateReason::NNI(dirty_node_idx)
-    } else {
-        TreeUpdateReason::Other
     }
 }
 

@@ -18,6 +18,8 @@ pub mod tree_parser;
 
 mod tree_node;
 pub use tree_node::*;
+pub(crate) mod topology_update;
+pub(crate) use topology_update::{sorted_children, topology_update_path};
 
 #[derive(PartialEq, Clone, Copy, PartialOrd, Eq, Ord, Hash)]
 pub enum NodeIdx {

@@ -15,6 +15,9 @@ use crate::tree::NodeIdx::{self, Internal, Leaf};
 use crate::{bail, Result};
 
 mod cache;
+mod path;
+pub use path::GeneralizedEdgeReestimator;
+pub(crate) use path::MAX_REESTIMATION_NODES;
 
 /// Size of the dynamic programming column: 2 (assignments) * 2 (deletion or not) ^ 5 (edges) = 128, see [`QuartetEdges`].
 const DP_COL_SIZE: usize = 128;
