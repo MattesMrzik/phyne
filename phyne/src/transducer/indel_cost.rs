@@ -513,11 +513,17 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCostBuilder<T, AA> {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod private_tests {
+    use std::num::NonZeroUsize;
+
+    use approx::assert_relative_eq;
+
     use super::*;
     use crate::alignment::{AncestralAlignment, Sequences, MASA};
+    use crate::evolutionary_models::FrequencyOptimisation;
     use crate::likelihood::ModelSearchCost;
+    use crate::optimisers::{BranchOptimiser, ModelOptimiser, StopCondition};
     use crate::phylo_info::PhyloInfo;
-    use crate::tkf_model::transducer::MyTKFTransducer;
+    use crate::tkf_model::transducer::{MyTKFTransducer, Tkf92Alifritz};
     use crate::{record_wo_desc as record, tree};
 
     fn test_phylo() -> PhyloInfo<MASA> {
@@ -950,7 +956,7 @@ mod private_tests {
 
     #[test]
     fn reestimation_invalidates_only_incident_block_caches() {
-        let mut cost =
+        let cost =
             TransducerIndelCostBuilder::new(MyTKFTransducer::default(), nni_test_phylo()).build();
         let _ = cost.logl();
         assert!(cost.info.borrow().blocks_valid.ones().count() > 0);
@@ -972,5 +978,87 @@ mod private_tests {
         assert!(cost.info.borrow().blocks_valid[other_id]);
         assert!(cost.info.borrow().prior_blocks_valid[other_id]);
         assert!(cost.info.borrow().prior_blocks_valid[root_id]);
+    }
+
+    /// Re-estimates the adjacent pair `I2`/`I1` after populating all caches and
+    /// asserts that at least one ancestral mapping actually changed.
+    fn reestimate_pair_changing_ancestors<T: Transducer>(cost: &mut TransducerIndelCost<T, MASA>) {
+        let _ = cost.logl();
+        let i2 = cost.phylo().tree.by_id("I2").idx;
+        let i1 = cost.phylo().tree.by_id("I1").idx;
+        let before = [
+            cost.phylo().msa.ancestral_map(&i2).clone(),
+            cost.phylo().msa.ancestral_map(&i1).clone(),
+        ];
+        let result = cost.reestimate_pair(&i2, &i1).unwrap();
+        assert!(
+            result
+                .mappings
+                .iter()
+                .zip(before.iter())
+                .any(|((_, after), before)| after != before),
+            "dataset chosen for this test does not change the re-estimated ancestors"
+        );
+    }
+
+    /// Asserts that both the cached log-likelihood and the cached block
+    /// structures agree with a cost built from scratch on the current state.
+    fn assert_cached_cost_and_blocks_match_fresh<T: Transducer>(
+        cost: &TransducerIndelCost<T, MASA>,
+    ) {
+        let logl = cost.logl();
+        let fresh =
+            TransducerIndelCostBuilder::new(cost.model().clone(), cost.phylo().clone()).build();
+        let fresh_logl = fresh.logl();
+        assert_relative_eq!(logl, fresh_logl, epsilon = 1e-10);
+        assert_eq!(
+            cost.info.borrow().edge_blocks,
+            fresh.info.borrow().edge_blocks
+        );
+        assert_eq!(
+            cost.info.borrow().prior_blocks,
+            fresh.info.borrow().prior_blocks
+        );
+    }
+
+    fn check_reestimation_then_parameter_optimisation<T: Transducer>(model: T) {
+        let mut cost = TransducerIndelCostBuilder::new(model, nni_test_phylo()).build();
+        reestimate_pair_changing_ancestors(&mut cost);
+
+        let result = ModelOptimiser::with_stop_condition(
+            cost,
+            FrequencyOptimisation::Fixed,
+            StopCondition::fixed_iter(NonZeroUsize::new(1).unwrap()),
+        )
+        .run()
+        .unwrap();
+        assert_relative_eq!(result.final_cost, result.cost.logl(), epsilon = 1e-10);
+        assert_cached_cost_and_blocks_match_fresh(&result.cost);
+    }
+
+    fn check_reestimation_then_branch_length_optimisation<T: Transducer>(model: T) {
+        let mut cost = TransducerIndelCostBuilder::new(model, nni_test_phylo()).build();
+        reestimate_pair_changing_ancestors(&mut cost);
+
+        let result = BranchOptimiser::with_stop_condition(
+            cost,
+            StopCondition::fixed_iter(NonZeroUsize::new(1).unwrap()),
+        )
+        .run()
+        .unwrap();
+        assert_relative_eq!(result.final_cost, result.cost.logl(), epsilon = 1e-10);
+        assert_cached_cost_and_blocks_match_fresh(&result.cost);
+    }
+
+    #[test]
+    fn reestimation_then_parameter_optimisation_updates_caches() {
+        check_reestimation_then_parameter_optimisation(MyTKFTransducer::default());
+        check_reestimation_then_parameter_optimisation(Tkf92Alifritz::new(&[1.0, 2.0, 0.3]));
+    }
+
+    #[test]
+    fn reestimation_then_branch_length_optimisation_updates_caches() {
+        check_reestimation_then_branch_length_optimisation(MyTKFTransducer::default());
+        check_reestimation_then_branch_length_optimisation(Tkf92Alifritz::new(&[1.0, 2.0, 0.3]));
     }
 }
