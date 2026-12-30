@@ -23,8 +23,9 @@ use crate::evolutionary_models::FreqVector;
 use crate::likelihood::{ModelSearchCost, ParamRange, TreeSearchCost};
 use crate::phylo_info::PhyloInfo;
 use crate::transducer::{
-    ln_path_score, Accum, EdgeMachine, PairState, ReestimateResult, Reestimator,
-    SetReestimateResult, Transducer, TransducerParams, MAX_SET_NODES, MAX_SET_STATE_BITS,
+    ln_block_path_score, ln_prior_from_blocks, EdgeMachine, PairBlock, PairState, PresenceBlocks,
+    ReestimateResult, Reestimator, SetReestimateResult, Transducer, TransducerParams,
+    MAX_SET_NODES, MAX_SET_STATE_BITS,
 };
 use crate::tree::NodeIdx;
 use crate::tree::NodeIdx::{Internal, Leaf};
@@ -40,11 +41,13 @@ lazy_static! {
 /// All values are indexed by node, where the entry for a node describes the edge
 /// above it (the root has no edge, so its entry is unused).
 ///
-/// Two validity sets keep the caches independent:
+/// Three validity sets keep the caches independent:
 /// - `machines_valid` depends only on the model parameters and branch lengths,
 ///   so re-estimating a sequence keeps the machine cache intact;
-/// - `ln_edge_valid` additionally depends on the MSA (the edge columns and the
-///   parent's mapping), so sequence changes invalidate it.
+/// - `blocks_valid` / `prior_blocks_valid` depend only on the MSA mappings, so
+///   parameter and branch-length changes reuse the cached block structures;
+/// - `ln_edge_valid` additionally depends on the edge score inputs (MSA, params,
+///   blen), so sequence changes invalidate it.
 #[derive(Clone, Debug)]
 pub struct TransducerModelInfo {
     /// The edge machine built for the branch above each node (cached because
@@ -52,6 +55,14 @@ pub struct TransducerModelInfo {
     machines: Vec<Option<EdgeMachine>>,
     /// Whether the cached machine for a node is current (params + branch length).
     machines_valid: FixedBitSet,
+    /// Run-length encoded pairwise alignment blocks of the edge above each node.
+    edge_blocks: Vec<Option<Vec<PairBlock>>>,
+    /// Whether the cached pairwise block structure for a node is current (MSA only).
+    blocks_valid: FixedBitSet,
+    /// Run-length encoded presence pattern of each node, for prior evaluation.
+    prior_blocks: Vec<Option<PresenceBlocks>>,
+    /// Whether the cached presence blocks of a node are current (MSA only).
+    prior_blocks_valid: FixedBitSet,
     /// Log conditional `P(child | parent)` of the edge above each node.
     ln_edge: Vec<f64>,
     /// Whether the cached edge score for a node is current (MSA + params + blen).
@@ -64,6 +75,10 @@ impl TransducerModelInfo {
         TransducerModelInfo {
             machines: vec![None; n_nodes],
             machines_valid: FixedBitSet::with_capacity(n_nodes),
+            edge_blocks: vec![None; n_nodes],
+            blocks_valid: FixedBitSet::with_capacity(n_nodes),
+            prior_blocks: vec![None; n_nodes],
+            prior_blocks_valid: FixedBitSet::with_capacity(n_nodes),
             ln_edge: vec![0.0; n_nodes],
             ln_edge_valid: FixedBitSet::with_capacity(n_nodes),
         }
@@ -73,10 +88,51 @@ impl TransducerModelInfo {
     /// edge above `node` and the edges to `node`'s children. All other edges only
     /// depend on their own (unchanged) endpoints and stay valid.
     pub(super) fn invalidate_incident(&mut self, node: &NodeIdx, children: &[NodeIdx]) {
-        self.ln_edge_valid.set(usize::from(node), false);
+        let node_id = usize::from(node);
+        self.ln_edge_valid.set(node_id, false);
+        self.blocks_valid.set(node_id, false);
+        self.prior_blocks_valid.set(node_id, false);
         for child in children {
-            self.ln_edge_valid.set(usize::from(child), false);
+            let child_id = usize::from(child);
+            self.ln_edge_valid.set(child_id, false);
+            self.blocks_valid.set(child_id, false);
         }
+    }
+
+    /// Builds and caches the pairwise state blocks of the edge above `child` if
+    /// they are not current yet.
+    fn ensure_edge_blocks<AA: AncestralAlignment>(
+        &mut self,
+        phylo: &PhyloInfo<AA>,
+        child: &NodeIdx,
+    ) {
+        let child_id = usize::from(child);
+        if self.blocks_valid[child_id] {
+            return;
+        }
+        let parent = phylo
+            .tree
+            .parent(child)
+            .expect("only the root has no parent");
+        let blocks = pair_blocks(mapping(phylo, &parent), mapping(phylo, child));
+        self.edge_blocks[child_id] = Some(blocks);
+        self.blocks_valid.set(child_id, true);
+    }
+
+    /// Builds and caches the presence blocks of `node` if they are not current
+    /// yet.
+    fn ensure_prior_blocks<AA: AncestralAlignment>(
+        &mut self,
+        phylo: &PhyloInfo<AA>,
+        node: &NodeIdx,
+    ) {
+        let node_id = usize::from(node);
+        if self.prior_blocks_valid[node_id] {
+            return;
+        }
+        let blocks = PresenceBlocks::from_mapping(mapping(phylo, node));
+        self.prior_blocks[node_id] = Some(blocks);
+        self.prior_blocks_valid.set(node_id, true);
     }
 
     /// Returns the `(node, machine)` pairs needed to re-estimate `nodes`, reusing
@@ -175,10 +231,11 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCost<T, AA> {
             .tree
             .parent(node)
             .expect("only the root has no parent");
-        let columns = pairwise_columns(&self.phylo, node, &parent);
-        let parent_mapping = self.phylo.msa.ancestral_map(&parent);
+        let parent_id = usize::from(parent);
 
         let mut info = self.info.borrow_mut();
+        info.ensure_edge_blocks(&self.phylo, node);
+        info.ensure_prior_blocks(&self.phylo, &parent);
         if !info.machines_valid[node_id] {
             info.machines[node_id] = Some(self.model.edge_machine(self.phylo.tree.node(node).blen));
             info.machines_valid.set(node_id, true);
@@ -187,8 +244,18 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCost<T, AA> {
             let machine = info.machines[node_id]
                 .as_ref()
                 .expect("the machine was built above");
-            ln_path_score(machine, &columns, Accum::Forward)
-                - self.model.parent_ln_prior(parent_mapping)
+            let blocks = info.edge_blocks[node_id]
+                .as_deref()
+                .expect("the edge blocks were built above");
+            let parent_blocks = info.prior_blocks[parent_id]
+                .as_ref()
+                .expect("the parent prior blocks were built above");
+            ln_block_path_score(machine, blocks)
+                - ln_prior_from_blocks(
+                    self.model.parent_prior(),
+                    parent_blocks,
+                    self.model.params(),
+                )
         };
         info.ln_edge[node_id] = ln_edge;
         info.ln_edge_valid.set(node_id, true);
@@ -201,9 +268,17 @@ impl<T: Transducer, AA: AncestralAlignment> TransducerIndelCost<T, AA> {
         for node in self.phylo.tree.postorder() {
             self.set_node(node);
         }
+        let root = self.phylo.tree.root;
+        let root_prior = {
+            let mut info = self.info.borrow_mut();
+            info.ensure_prior_blocks(&self.phylo, &root);
+            let root_blocks = info.prior_blocks[usize::from(root)]
+                .as_ref()
+                .expect("the root prior blocks were built above");
+            ln_prior_from_blocks(self.model.root_prior(), root_blocks, self.model.params())
+        };
         let info = self.info.borrow();
-        let root_mapping = self.phylo.msa.ancestral_map(&self.phylo.tree.root);
-        self.model.root_ln_prior(root_mapping) + info.ln_edge.iter().sum::<f64>()
+        root_prior + info.ln_edge.iter().sum::<f64>()
     }
 
     /// Re-estimates the ancestral sequence at `node` by Viterbi over the
@@ -253,18 +328,20 @@ pub(crate) fn mapping<'a, AA: AncestralAlignment>(
     }
 }
 
-/// Projects the alignment onto the edge `parent -> child`, returning the sequence
-/// of [`PairState`] columns and dropping both-gap columns.
-fn pairwise_columns<AA: AncestralAlignment>(
-    phylo: &PhyloInfo<AA>,
-    child: &NodeIdx,
-    parent: &NodeIdx,
-) -> Vec<PairState> {
-    mapping(phylo, parent)
-        .iter()
-        .zip(mapping(phylo, child))
-        .filter_map(|(parent, child)| PairState::from_presence(parent.is_some(), child.is_some()))
-        .collect()
+/// Projects the two mappings onto the edge `parent -> child`, returning
+/// run-length encoded [`PairState`] blocks and dropping both-gap columns.
+fn pair_blocks(parent: &Mapping, child: &Mapping) -> Vec<PairBlock> {
+    let mut blocks: Vec<PairBlock> = Vec::new();
+    for (parent, child) in parent.iter().zip(child) {
+        let Some(state) = PairState::from_presence(parent.is_some(), child.is_some()) else {
+            continue;
+        };
+        match blocks.last_mut() {
+            Some(last) if last.state == state => last.len += 1,
+            _ => blocks.push(PairBlock { state, len: 1 }),
+        }
+    }
+    blocks
 }
 
 impl<T: Transducer, AA: AncestralAlignment> ModelSearchCost for TransducerIndelCost<T, AA> {
@@ -360,13 +437,16 @@ impl<T: Transducer, AA: AncestralAlignment> TreeSearchCost for TransducerIndelCo
                 {
                     info.ln_edge_valid.set(idx, false);
                 }
-                if children_changed {
+                if node.parent != new_node.parent || children_changed {
+                    info.blocks_valid.set(idx, false);
                     for child in old_tree
                         .children(&node.idx)
                         .iter()
                         .chain(tree.children(&node.idx))
                     {
-                        info.ln_edge_valid.set(usize::from(*child), false);
+                        let child_id = usize::from(*child);
+                        info.ln_edge_valid.set(child_id, false);
+                        info.blocks_valid.set(child_id, false);
                     }
                 }
             }
@@ -815,5 +895,82 @@ mod private_tests {
         let fresh_model = MyTKFTransducer::new(&atomic);
         let fresh = TransducerIndelCostBuilder::new(fresh_model, cost.phylo().clone()).build();
         assert_relative_eq!(cost.logl(), fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn block_caches_are_reused_across_parameter_and_branch_length_changes() {
+        use crate::likelihood::TreeSearchCost;
+        use approx::assert_relative_eq;
+
+        let mut cost = test_cost();
+        let _ = cost.logl();
+        let n_blocks_valid = cost.info.borrow().blocks_valid.ones().count();
+        let n_prior_valid = cost.info.borrow().prior_blocks_valid.ones().count();
+        assert!(n_blocks_valid > 0);
+        assert!(n_prior_valid > 0);
+        let edge_blocks = cost.info.borrow().edge_blocks.clone();
+        let prior_blocks = cost.info.borrow().prior_blocks.clone();
+
+        cost.set_param(2, 0.3);
+        assert_eq!(
+            cost.info.borrow().blocks_valid.ones().count(),
+            n_blocks_valid
+        );
+        assert_eq!(
+            cost.info.borrow().prior_blocks_valid.ones().count(),
+            n_prior_valid
+        );
+        assert_eq!(cost.info.borrow().edge_blocks, edge_blocks);
+        assert_eq!(cost.info.borrow().prior_blocks, prior_blocks);
+
+        let _ = cost.logl();
+        let mut tree = cost.phylo().tree.clone();
+        let leaf = cost.phylo().tree.by_id("A0").idx;
+        tree.set_blen(&leaf, 0.5);
+        cost.update_tree(tree);
+        assert_eq!(
+            cost.info.borrow().blocks_valid.ones().count(),
+            n_blocks_valid
+        );
+        assert_eq!(
+            cost.info.borrow().prior_blocks_valid.ones().count(),
+            n_prior_valid
+        );
+        assert_eq!(cost.info.borrow().edge_blocks, edge_blocks);
+        assert_eq!(cost.info.borrow().prior_blocks, prior_blocks);
+
+        // The recomputed score still matches a fresh cost.
+        let cached = cost.logl();
+        let params = cost.model().params();
+        let atomic = [params.lambda(), params.mu(), params.r()];
+        let fresh_model = MyTKFTransducer::new(&atomic);
+        let fresh = TransducerIndelCostBuilder::new(fresh_model, cost.phylo().clone()).build();
+        assert_relative_eq!(cached, fresh.logl(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn reestimation_invalidates_only_incident_block_caches() {
+        let mut cost =
+            TransducerIndelCostBuilder::new(MyTKFTransducer::default(), nni_test_phylo()).build();
+        let _ = cost.logl();
+        assert!(cost.info.borrow().blocks_valid.ones().count() > 0);
+        assert!(cost.info.borrow().prior_blocks_valid.ones().count() > 0);
+
+        let node = cost.phylo().tree.by_id("I1").idx;
+        let other = cost.phylo().tree.by_id("I2").idx;
+        let root_id = usize::from(cost.phylo().tree.root);
+        let other_id = usize::from(other);
+        let children: Vec<NodeIdx> = cost.phylo().tree.children(&node).to_vec();
+        cost.info.borrow_mut().invalidate_incident(&node, &children);
+        let node_id = usize::from(node);
+        assert!(!cost.info.borrow().blocks_valid[node_id]);
+        for child in children {
+            assert!(!cost.info.borrow().blocks_valid[usize::from(child)]);
+        }
+        assert!(!cost.info.borrow().prior_blocks_valid[node_id]);
+        // Other nodes (for example the parent I2 and the root prior) keep their blocks.
+        assert!(cost.info.borrow().blocks_valid[other_id]);
+        assert!(cost.info.borrow().prior_blocks_valid[other_id]);
+        assert!(cost.info.borrow().prior_blocks_valid[root_id]);
     }
 }

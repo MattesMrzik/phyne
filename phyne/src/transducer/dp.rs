@@ -33,6 +33,75 @@ fn combine(accum: Accum, a: f64, b: f64) -> f64 {
     }
 }
 
+/// A maximal run of pairwise-alignment columns with the same [`PairState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PairBlock {
+    /// The pair state shared by every column in the block.
+    pub state: PairState,
+    /// Number of columns in the block.
+    pub len: usize,
+}
+
+/// Computes the forward score of a block-compressed pairwise alignment.
+///
+/// Each [`PairBlock`] is a run of `len` columns with constant pair state. For
+/// machines with one emitting state per [`PairState`] class (the case for the
+/// shipped TKF92/Alifritz/H20 machines), the hidden state path is uniquely
+/// determined by the pair-state sequence. Within a block the first column uses
+/// the entry transition and the remaining `len - 1` columns use the diagonal
+/// self-transition of that state, so the whole block is folded into one step.
+///
+/// If a machine has several states per class, the blocks are expanded and the
+/// ordinary per-column forward pass is used as a fallback.
+pub(crate) fn ln_block_path_score(machine: &EdgeMachine, blocks: &[PairBlock]) -> f64 {
+    if blocks.is_empty() {
+        return machine.ln_start_to_end();
+    }
+    let n_states = machine.n_states();
+    let mut state_for_class = [usize::MAX; 3];
+    for state in 0..n_states {
+        let class = machine.class(state) as usize;
+        if state_for_class[class] != usize::MAX {
+            return ln_block_path_score_fallback(machine, blocks);
+        }
+        state_for_class[class] = state;
+    }
+    if state_for_class.iter().any(|&state| state == usize::MAX) {
+        return ln_block_path_score_fallback(machine, blocks);
+    }
+
+    let state_of = |pair_state: PairState| state_for_class[pair_state as usize];
+    let first = blocks[0];
+    let first_state = state_of(first.state);
+    let mut total = machine.ln_start(first_state);
+    if first.len > 1 {
+        total += (first.len - 1) as f64 * machine.ln_trans(first_state, first_state);
+    }
+    let mut previous = first_state;
+    for block in &blocks[1..] {
+        let state = state_of(block.state);
+        if state == previous {
+            total += block.len as f64 * machine.ln_trans(state, state);
+        } else {
+            total += machine.ln_trans(previous, state);
+            if block.len > 1 {
+                total += (block.len - 1) as f64 * machine.ln_trans(state, state);
+            }
+        }
+        previous = state;
+    }
+    total + machine.ln_end(previous)
+}
+
+fn ln_block_path_score_fallback(machine: &EdgeMachine, blocks: &[PairBlock]) -> f64 {
+    let n_columns: usize = blocks.iter().map(|block| block.len).sum();
+    let mut columns = Vec::with_capacity(n_columns);
+    for block in blocks {
+        columns.extend(std::iter::repeat(block.state).take(block.len));
+    }
+    ln_path_score(machine, &columns, Accum::Forward)
+}
+
 /// Computes the log score of a pairwise alignment, given as the sequence of
 /// [`PairState`] columns (both-gap columns already removed), under `machine`.
 ///
@@ -206,5 +275,95 @@ mod private_tests {
         let expected = -1.0 + (-0.5) * 3.0 - 2.0;
         assert_relative_eq!(ln_path_score(&machine, &columns, Accum::Forward), expected);
         assert_relative_eq!(ln_path_score(&machine, &columns, Accum::Viterbi), expected);
+    }
+
+    fn blocks_of(columns: &[PairState]) -> Vec<PairBlock> {
+        let mut blocks: Vec<PairBlock> = Vec::new();
+        for &state in columns {
+            match blocks.last_mut() {
+                Some(last) if last.state == state => last.len += 1,
+                _ => blocks.push(PairBlock { state, len: 1 }),
+            }
+        }
+        blocks
+    }
+
+    #[test]
+    fn block_score_matches_column_forward_score() {
+        let machine = test_machine();
+        let cases = [
+            vec![],
+            vec![PairState::Match],
+            vec![PairState::Match; 5],
+            vec![PairState::Insert, PairState::Insert, PairState::Insert],
+            vec![
+                PairState::Match,
+                PairState::Insert,
+                PairState::Insert,
+                PairState::Match,
+            ],
+            vec![
+                PairState::Delete,
+                PairState::Delete,
+                PairState::Insert,
+                PairState::Match,
+                PairState::Match,
+            ],
+        ];
+        for columns in cases {
+            let blocks = blocks_of(&columns);
+            assert_relative_eq!(
+                ln_block_path_score(&machine, &blocks),
+                ln_path_score(&machine, &columns, Accum::Forward)
+            );
+        }
+    }
+
+    #[test]
+    fn block_score_handles_adjacent_same_state_blocks() {
+        let machine = test_machine();
+        let blocks = [
+            PairBlock {
+                state: PairState::Match,
+                len: 2,
+            },
+            PairBlock {
+                state: PairState::Match,
+                len: 3,
+            },
+        ];
+        let columns = vec![PairState::Match; 5];
+        assert_relative_eq!(
+            ln_block_path_score(&machine, &blocks),
+            ln_path_score(&machine, &columns, Accum::Forward)
+        );
+    }
+
+    #[test]
+    fn block_score_falls_back_for_multiple_states_per_class() {
+        let class = vec![
+            PairState::Match,
+            PairState::Match,
+            PairState::Insert,
+            PairState::Delete,
+        ];
+        let machine = EdgeMachine::from_fn(
+            class,
+            vec![-1.0, -2.0, -1.5, -1.2],
+            vec![-0.5, -0.4, -0.6, -0.7],
+            |src, dest| -((src * 4 + dest) as f64) * 0.1,
+            -3.0,
+        );
+        let columns = vec![
+            PairState::Match,
+            PairState::Match,
+            PairState::Insert,
+            PairState::Delete,
+            PairState::Delete,
+        ];
+        assert_relative_eq!(
+            ln_block_path_score(&machine, &blocks_of(&columns)),
+            ln_path_score(&machine, &columns, Accum::Forward)
+        );
     }
 }

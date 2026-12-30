@@ -29,6 +29,7 @@ pub use h20::{H20Machine, H20Params, H20Transducer};
 mod indel_cost;
 pub use indel_cost::*;
 mod dp;
+pub(crate) use dp::{ln_block_path_score, PairBlock};
 pub use dp::{ln_path_score, logsumexp, Accum};
 mod machine;
 pub use machine::{EdgeMachine, PairState};
@@ -36,6 +37,7 @@ mod params;
 pub use params::TransducerParams;
 mod prior;
 pub use prior::NodePrior;
+pub(crate) use prior::{ln_prior_from_blocks, PresenceBlocks};
 
 mod reestimate;
 pub use reestimate::{ReestimateResult, Reestimator, SetReestimateResult};
